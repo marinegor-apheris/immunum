@@ -216,7 +216,8 @@ class Annotator:
 
         method: How sequences are numbered, either ``"alignment"`` (the default,
             Needleman-Wunsch alignment against an immune consensus) or ``"anarcii"``
-            (the ANARCII sequence-to-sequence model). ``"anarcii"`` needs a build with
+            (the ANARCII sequence-to-sequence model), or ``"anarcii_legacy"`` (the first
+            integration of that model). ``"anarcii"`` needs a build with
             the ``anarcii`` feature and numbers antibody chains only. It reads at most
             200 residues: a longer sequence gets ``error_kind``
             ``"sequence_too_long"``. Its confidence is the model's score divided by 30,

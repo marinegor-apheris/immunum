@@ -178,13 +178,13 @@ impl Annotator {
 
         for &chain in chains {
             scheme.validate_chain(chain)?;
-            if method == Method::Anarcii && TCR_CHAINS.contains(&chain) {
+            if method.uses_model() && TCR_CHAINS.contains(&chain) {
                 return Err(Error::UnsupportedMethodChain { method, chain });
             }
         }
 
         #[cfg(not(feature = "anarcii"))]
-        if method == Method::Anarcii {
+        if method.uses_model() {
             return Err(Error::MethodUnavailable { method });
         }
 
@@ -362,7 +362,7 @@ impl Annotator {
                     sequence.len(),
                 ))
             }
-            Method::Anarcii => self.model_domain(sequence, part),
+            Method::Anarcii | Method::AnarciiLegacy => self.model_domain(sequence, part),
         }
     }
 
@@ -654,20 +654,24 @@ mod tests {
     #[test]
     fn the_anarcii_method_rejects_tcr_chains() {
         for &chain in TCR_CHAINS {
-            assert!(matches!(
-                Annotator::with_method(&[chain], Scheme::IMGT, None, Method::Anarcii),
-                Err(Error::UnsupportedMethodChain { .. })
-            ));
+            for method in [Method::Anarcii, Method::AnarciiLegacy] {
+                assert!(matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Err(Error::UnsupportedMethodChain { .. })
+                ));
+            }
         }
     }
 
     #[cfg(not(feature = "anarcii"))]
     #[test]
     fn the_anarcii_method_needs_its_feature() {
-        assert!(matches!(
-            Annotator::with_method(&[Chain::IGH], Scheme::IMGT, None, Method::Anarcii),
-            Err(Error::MethodUnavailable { .. })
-        ));
+        for method in [Method::Anarcii, Method::AnarciiLegacy] {
+            assert!(matches!(
+                Annotator::with_method(&[Chain::IGH], Scheme::IMGT, None, method),
+                Err(Error::MethodUnavailable { .. })
+            ));
+        }
     }
 
     // The range was only checked by the Python wrapper; JavaScript, Polars and the CLI accepted any value.

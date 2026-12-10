@@ -177,7 +177,7 @@ fn unknown_scheme(name: &str) -> Error {
 }
 
 /// How sequences are numbered: by alignment (the default) or by the ANARCII model. Parses
-/// case-insensitively from its name (`alignment`, `anarcii`).
+/// case-insensitively from its name (`alignment`, `anarcii`, `anarcii_legacy`).
 #[cfg_attr(feature = "python", pyclass(get_all))]
 #[derive(
     Debug,
@@ -206,6 +206,31 @@ pub enum Method {
     /// The ANARCII sequence-to-sequence model (the `anarcii` feature)
     #[strum(to_string = "Anarcii", serialize = "anarcii", ascii_case_insensitive)]
     Anarcii,
+    /// The first integration of the ANARCII model, which reproduces the ANARCII package
+    /// exactly (the `anarcii` feature)
+    #[strum(
+        to_string = "Anarcii legacy",
+        serialize = "anarcii_legacy",
+        ascii_case_insensitive
+    )]
+    AnarciiLegacy,
+}
+
+impl Method {
+    /// Whether this method numbers with the ANARCII model, which needs the `anarcii` feature
+    /// and numbers antibody chains only.
+    pub fn uses_model(self) -> bool {
+        matches!(self, Method::Anarcii | Method::AnarciiLegacy)
+    }
+
+    /// The name users write for this method, in every interface.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Alignment => "alignment",
+            Method::Anarcii => "anarcii",
+            Method::AnarciiLegacy => "anarcii_legacy",
+        }
+    }
 }
 
 fn unknown_method(name: &str) -> Error {

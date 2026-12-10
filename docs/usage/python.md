@@ -25,7 +25,7 @@ with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii")
 - `min_confidence`: sequences whose best score falls below it, `0.5` by default, get a
   `low_confidence` result instead of a numbering. `0.0` turns the check off; see
   [Confidence](../concepts.md#confidence).
-- `method`: `"alignment"`, the default, or `"anarcii"` to number antibody chains with the ANARCII
+- `method`: `"alignment"`, the default, or `"anarcii"` or `"anarcii_legacy"` to number antibody chains with the ANARCII
   model instead; see [The ANARCII method](anarcii.md).
 
 ## Numbering

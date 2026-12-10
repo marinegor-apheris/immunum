@@ -551,11 +551,11 @@ ANARCII_GOLDEN = [
 ]
 
 
-@pytest.fixture(scope="class")
-def anarcii():
-    """An annotator on the `anarcii` method, or a skip in a build without the feature."""
+@pytest.fixture(scope="class", params=["anarcii", "anarcii_legacy"])
+def anarcii(request):
+    """An annotator on a method that numbers with the model, or a skip in a build without it."""
     try:
-        return immunum.Annotator(AB_CHAINS, "IMGT", method="anarcii")
+        return immunum.Annotator(AB_CHAINS, "IMGT", method=request.param)
     except immunum.Error as error:
         if error.kind == "method_unavailable":
             pytest.skip("this build was made without the `anarcii` feature")
@@ -566,7 +566,7 @@ class TestAnarciiMethod:
     """The `anarcii` method through the Python interface, against the reference."""
 
     def test_the_method_name_is_case_insensitive(self):
-        for method in ["Anarcii", "ANARCII"]:
+        for method in ["Anarcii", "ANARCII", "Anarcii_Legacy"]:
             assert immunum.Annotator(AB_CHAINS, "imgt", method=method) is not None
 
     def test_a_sequence_is_numbered_like_the_reference(self, anarcii):
@@ -626,3 +626,11 @@ class TestAnarciiMethod:
         assert re_annotator.number(numbered["sequence"]) == anarcii.number(
             numbered["sequence"]
         )
+
+    def test_the_legacy_method_numbers_like_anarcii(self):
+        legacy = immunum.Annotator(AB_CHAINS, "imgt", method="anarcii_legacy")
+        current = immunum.Annotator(AB_CHAINS, "imgt", method="anarcii")
+        numbered = [case for case in ANARCII_GOLDEN if case["error"] is None]
+        assert numbered
+        for case in numbered:
+            assert legacy.number(case["sequence"]) == current.number(case["sequence"])

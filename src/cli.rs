@@ -14,7 +14,11 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(name = "immunum", version, about = "Immune receptor sequence numbering")]
+#[command(
+    name = "immunum",
+    version,
+    about = "Immune receptor sequence numbering"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -40,7 +44,7 @@ struct AnnotateArgs {
     /// Chain filter: h,k,l,a,b,g,d or groups: ig, tcr, all
     #[arg(short, long, default_value = "ig")]
     chain: String,
-    /// Numbering method: alignment, or anarcii (needs a build with the `anarcii` feature)
+    /// Numbering method: alignment, anarcii or anarcii_legacy (the last two need a build with the `anarcii` feature)
     #[arg(short, long, default_value = "alignment")]
     method: String,
     /// Output format: tsv, json, jsonl

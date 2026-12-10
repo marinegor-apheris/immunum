@@ -119,8 +119,11 @@ impl Golden {
     }
 }
 
-fn annotator() -> Annotator {
-    Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, None, Method::Anarcii).unwrap()
+/// Both methods that number with the model. They number identically.
+const MODEL_METHODS: [Method; 2] = [Method::Anarcii, Method::AnarciiLegacy];
+
+fn annotator(method: Method) -> Annotator {
+    Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, None, method).unwrap()
 }
 
 /// Why `annotator` numbers `golden` differently from the reference, or `None` when it doesn't
@@ -210,14 +213,16 @@ fn the_golden_set_matches_the_reference() {
     }
     assert!(records.iter().any(|record| record.error.is_some()));
 
-    let differences = differences(&annotator(), &records);
-    assert!(
-        differences.is_empty(),
-        "{} of {} sequences differ from the reference:\n{}",
-        differences.len(),
-        records.len(),
-        differences.join("\n")
-    );
+    for method in MODEL_METHODS {
+        let differences = differences(&annotator(method), &records);
+        assert!(
+            differences.is_empty(),
+            "{} of {} sequences differ from the reference:\n{}",
+            differences.len(),
+            records.len(),
+            differences.join("\n")
+        );
+    }
 }
 
 /// Each scheme numbers what the model found: one position per numbered residue, in the chain
@@ -225,30 +230,31 @@ fn the_golden_set_matches_the_reference() {
 #[test]
 fn every_scheme_numbers_a_model_result() {
     let heavy = "QVTLKESGPTLVKPTQTLTLTCTFSGFSLRTSRVGVSWIRQPPGKALEWLAHIYWDDDKRYNPSLKSRLTISKDTSKNQVVLTMTNMDPVDTATYYCARRGFYGRKYEVNHFDYWGQGTTVTVSS";
-    for scheme in [
-        Scheme::IMGT,
-        Scheme::Kabat,
-        Scheme::Chothia,
-        Scheme::Martin,
-        Scheme::Aho,
-    ] {
-        let annotator =
-            Annotator::with_method(&ANTIBODY_CHAINS, scheme, None, Method::Anarcii).unwrap();
-        let result = annotator.number(heavy).unwrap();
-        assert_eq!(result.chain, Chain::IGH, "{scheme}");
-        assert_eq!(result.scheme, scheme);
-        assert_eq!(
-            result.positions.len(),
-            result.query_end + 1 - result.query_start,
-            "{scheme}"
-        );
-        let segments = result.segment(heavy).unwrap();
-        let rebuilt: String = segments
-            .regions()
-            .iter()
-            .map(|(_, residues)| *residues)
-            .collect();
-        assert_eq!(rebuilt, heavy, "{scheme}");
+    for method in MODEL_METHODS {
+        for scheme in [
+            Scheme::IMGT,
+            Scheme::Kabat,
+            Scheme::Chothia,
+            Scheme::Martin,
+            Scheme::Aho,
+        ] {
+            let annotator = Annotator::with_method(&ANTIBODY_CHAINS, scheme, None, method).unwrap();
+            let result = annotator.number(heavy).unwrap();
+            assert_eq!(result.chain, Chain::IGH, "{scheme}");
+            assert_eq!(result.scheme, scheme);
+            assert_eq!(
+                result.positions.len(),
+                result.query_end + 1 - result.query_start,
+                "{scheme}"
+            );
+            let segments = result.segment(heavy).unwrap();
+            let rebuilt: String = segments
+                .regions()
+                .iter()
+                .map(|(_, residues)| *residues)
+                .collect();
+            assert_eq!(rebuilt, heavy, "{scheme}");
+        }
     }
 }
 
@@ -269,19 +275,21 @@ fn a_sequence_past_the_model_limit_is_reported_as_too_long() {
     };
 
     // At the limit the model decides; one residue past it, the sequence is not its to number
-    let at_limit = annotator().number(&padded(MAX_SEQUENCE_LENGTH));
-    assert_ne!(
-        at_limit.err().map(|error| error.kind()),
-        Some("sequence_too_long")
-    );
-    let error = annotator()
-        .number(&padded(MAX_SEQUENCE_LENGTH + 1))
-        .unwrap_err();
-    assert_eq!(error.kind(), "sequence_too_long");
-    assert_eq!(
-        error.to_string(),
-        "sequence length 201 exceeds the maximum 200 the anarcii method numbers"
-    );
+    for method in MODEL_METHODS {
+        let at_limit = annotator(method).number(&padded(MAX_SEQUENCE_LENGTH));
+        assert_ne!(
+            at_limit.err().map(|error| error.kind()),
+            Some("sequence_too_long")
+        );
+        let error = annotator(method)
+            .number(&padded(MAX_SEQUENCE_LENGTH + 1))
+            .unwrap_err();
+        assert_eq!(error.kind(), "sequence_too_long");
+        assert_eq!(
+            error.to_string(),
+            "sequence length 201 exceeds the maximum 200 the anarcii method numbers"
+        );
+    }
 }
 
 #[test]
@@ -289,10 +297,11 @@ fn a_chain_the_annotator_was_not_asked_for_is_reported() {
     let records = read_golden(&golden_path());
     let kappa = records.iter().find(|record| record.chain == "K").unwrap();
 
-    let heavy_only =
-        Annotator::with_method(&[Chain::IGH], Scheme::IMGT, None, Method::Anarcii).unwrap();
-    let error = heavy_only.number(&kappa.sequence).unwrap_err();
-    assert_eq!(error.kind(), "chain_mismatch");
+    for method in MODEL_METHODS {
+        let heavy_only = Annotator::with_method(&[Chain::IGH], Scheme::IMGT, None, method).unwrap();
+        let error = heavy_only.number(&kappa.sequence).unwrap_err();
+        assert_eq!(error.kind(), "chain_mismatch");
+    }
 }
 
 /// The model's own cut-off refuses a sequence whatever `min_confidence` is, and the error
@@ -306,14 +315,16 @@ fn the_model_cut_off_applies_below_the_default_confidence() {
         .unwrap();
     assert!(refused.score < 15.0, "{}", refused.name);
 
-    let lenient =
-        Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::Anarcii).unwrap();
-    let error = lenient.number(&refused.sequence).unwrap_err();
-    assert_eq!(error.kind(), "low_confidence");
-    assert!(
-        error.to_string().contains(&format!("{:.2}", refused.score)),
-        "{error}"
-    );
+    for method in MODEL_METHODS {
+        let lenient =
+            Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), method).unwrap();
+        let error = lenient.number(&refused.sequence).unwrap_err();
+        assert_eq!(error.kind(), "low_confidence");
+        assert!(
+            error.to_string().contains(&format!("{:.2}", refused.score)),
+            "{error}"
+        );
+    }
 }
 
 /// A `min_confidence` above the model's cut-off applies to the model's score too.
@@ -326,28 +337,25 @@ fn a_strict_min_confidence_applies_to_the_model_score() {
         .filter(|record| record.error.is_none() && record.score < SCORE_SCALE)
         .min_by(|a, b| a.score.total_cmp(&b.score))
         .expect("a numbered sequence scored below 30");
-    let with_minimum = |min_confidence: f32| {
-        Annotator::with_method(
-            &ANTIBODY_CHAINS,
-            Scheme::IMGT,
-            Some(min_confidence),
-            Method::Anarcii,
-        )
-        .unwrap()
+    let with_minimum = |method: Method, min_confidence: f32| {
+        Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(min_confidence), method)
+            .unwrap()
     };
     let confidence = confidence(numbered.score);
 
-    assert!(with_minimum(confidence - 0.02)
-        .number(&numbered.sequence)
-        .is_ok());
-    let error = with_minimum(confidence + 0.02)
-        .number(&numbered.sequence)
-        .unwrap_err();
-    assert_eq!(error.kind(), "low_confidence");
-    assert!(
-        error.to_string().starts_with("alignment confidence"),
-        "{error}"
-    );
+    for method in MODEL_METHODS {
+        assert!(with_minimum(method, confidence - 0.02)
+            .number(&numbered.sequence)
+            .is_ok());
+        let error = with_minimum(method, confidence + 0.02)
+            .number(&numbered.sequence)
+            .unwrap_err();
+        assert_eq!(error.kind(), "low_confidence");
+        assert!(
+            error.to_string().starts_with("alignment confidence"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -356,7 +364,7 @@ fn full_scale() {
     let path = std::env::var("ANARCII_FULL_PARITY")
         .expect("set ANARCII_FULL_PARITY to a file written by `scripts/anarcii_golden.py --full`");
     let records = read_golden(Path::new(&path));
-    let annotator = annotator();
+    let annotator = annotator(Method::Anarcii);
 
     let differences = differences(&annotator, &records);
     let identical = records.len() - differences.len();

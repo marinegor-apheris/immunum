@@ -79,7 +79,7 @@
       "method": "Z",
       "min_confidence": null,
       "kind": "invalid_method",
-      "message": "unknown method 'Z' (options: Alignment/alignment, Anarcii/anarcii)"
+      "message": "unknown method 'Z' (options: Alignment/alignment, Anarcii/anarcii, Anarcii legacy/anarcii_legacy)"
     },
     {
       "chains": ["TRB"],
@@ -88,6 +88,14 @@
       "min_confidence": null,
       "kind": "unsupported_method_chain",
       "message": "Anarcii method only supported for antibody chains (IGH, IGK, IGL), not TRB"
+    },
+    {
+      "chains": ["TRB"],
+      "scheme": "imgt",
+      "method": "anarcii_legacy",
+      "min_confidence": null,
+      "kind": "unsupported_method_chain",
+      "message": "Anarcii legacy method only supported for antibody chains (IGH, IGK, IGL), not TRB"
     }
   ],
   "sequences": [

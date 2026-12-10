@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default and needs the `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and
   the `immunum` command it installs are built with it. Choose it with `method`:
   `Annotator(..., method="anarcii")` in Python, `method="anarcii"` on a Polars expression,
-  `--method anarcii` on the command line and `Annotator::with_method` in Rust. The documentation
+  `--method anarcii` on the command line and `Annotator::with_method` in Rust; `anarcii_legacy` is a second name for it. The documentation
   has a page for it, "The ANARCII method".
   - It numbers heavy, kappa and lambda chains of at most 200 residues. On every antibody sequence
     of the validation data its chain, IMGT positions with insertion letters and numbered residues

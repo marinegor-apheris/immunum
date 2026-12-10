@@ -209,7 +209,8 @@ impl Annotator {
             self.scheme.to_string(),
             // The minimum confidence is restored by `__setstate__`, as every field is
             None,
-            self.method.to_string(),
+            // A name `Annotator` parses back, which a method's display name need not be
+            self.method.name().to_string(),
         ))
     }
 }

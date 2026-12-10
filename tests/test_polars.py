@@ -399,3 +399,19 @@ class TestPolarsErrorCases:
             .to_dicts()
         )
         assert row["error"] is None
+
+
+def test_the_legacy_method_numbers_like_anarcii():
+    heavy = "QVTLKESGPTLVKPTQTLTLTCTFSGFSLRTSRVGVSWIRQPPGKALEWLAHIYWDDDKRYNPSLKSRLTISKDTSKNQVVLTMTNMDPVDTATYYCARRGFYGRKYEVNHFDYWGQGTTVTVSS"
+    df = polars.DataFrame({"sequence": [heavy]})
+    legacy = df.select(
+        imp.number(
+            "sequence", chains=["ig"], scheme="imgt", method="anarcii_legacy"
+        ).alias("n")
+    )["n"].to_list()
+    current = df.select(
+        imp.number("sequence", chains=["ig"], scheme="imgt", method="anarcii").alias(
+            "n"
+        )
+    )["n"].to_list()
+    assert legacy == current

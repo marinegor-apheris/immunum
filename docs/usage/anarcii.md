@@ -8,6 +8,8 @@ immunum can number a sequence in two ways, chosen per annotator with `method`:
   Informatics Group, is a small transformer that reads a sequence and writes an IMGT position
   for every residue. immunum runs the antibody model of its "accuracy" mode with the same weights
   as the Python package, on the CPU, through the [Burn](https://burn.dev) library.
+- `anarcii_legacy`: the first integration of that model. It numbers exactly as `anarcii`
+  does.
 
 Both produce IMGT positions, and the other schemes are derived from them the same way, so
 `scheme`, segmentation and the region boundaries work as before whichever method you choose.
