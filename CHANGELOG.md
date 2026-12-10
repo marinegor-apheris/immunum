@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     model refuses gets `low_confidence`, with the model's reason and score in the message.
   - The weights are embedded in the binary and redistributed under ANARCII's BSD-3-Clause
     licence; the notice is in `resources/anarcii/LICENSE-ANARCII`.
+  - Burn is pinned to 0.22.1 and the model runs on its `flex` CPU backend. Unoptimised builds
+    compile the `gemm-f16` crate optimised (see `Cargo.toml`), because it assembles ARM
+    half-precision instructions that the assembler otherwise rejects on ARM64 processors
+    without half-precision arithmetic.
   - `task test-anarcii` runs the tests of the feature, including the comparison with the ANARCII
     package. `task benchmark-anarcii` measures both methods on the same sequences, `task
     benchmark-anarcii-comparison` sets both against the ANARCII package on one core, and `task

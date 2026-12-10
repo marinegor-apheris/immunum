@@ -30,11 +30,9 @@ const DATA: &[u8] = include_bytes!("../../resources/anarcii/antibody_4_2_128_512
 /// The parameter count the export script checked the checkpoint against.
 const PARAMETER_COUNT: usize = 1_017_608;
 
-/// The device the model runs on: Burn's ndarray CPU backend, kept because its replacement
-/// `flex` cannot be built for aarch64 targets without the `fp16` feature.
-#[allow(deprecated)]
+/// The device the model runs on: Burn's `flex` CPU backend.
 pub(crate) fn device() -> Device {
-    Device::ndarray()
+    Device::flex()
 }
 
 /// Every tensor of the checkpoint by name, its values in PyTorch's layout.
