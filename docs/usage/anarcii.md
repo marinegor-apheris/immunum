@@ -24,6 +24,21 @@ Both produce IMGT positions, and the other schemes are derived from them the sam
 In a build without the feature, asking for the method is a setup mistake with the kind
 `method_unavailable`.
 
+**Unoptimised builds on ARM64.** The model runs on Burn's `flex` backend, which uses a
+matrix-multiplication crate that compiles ARM half-precision instructions. In an unoptimised
+build on a processor without half-precision arithmetic, the assembler rejects them. immunum's
+own `Cargo.toml` compiles that crate optimised in debug builds, which avoids it. A project that
+depends on immunum needs the same lines in its own `Cargo.toml` to build unoptimised on such a
+machine:
+
+```toml
+[profile.dev.package.gemm-f16]
+opt-level = 3
+```
+
+Optimised builds are not affected, and the Python package and the `immunum` command it installs
+are built optimised.
+
 ## Using it
 
 ```python
@@ -114,21 +129,21 @@ On one core of an ARM64 machine, in an optimised build, with the sequences of
 
 | | Alignment | Model in immunum | ANARCII package, one at a time | ANARCII package, in batches of 32 |
 |---|---|---|---|---|
-| One heavy chain (125 residues) | 0.33 ms | 31 ms | 183 ms | |
-| One kappa chain (113 residues) | 0.30 ms | 31 ms | 175 ms | |
-| One lambda chain (110 residues) | 0.29 ms | 27 ms | 174 ms | |
-| 200 sequencing reads | 62 ms | 5.6 s | about 40 s | 9.3 s |
+| One heavy chain (125 residues) | 0.33 ms | 11 ms | 268 ms | |
+| One kappa chain (113 residues) | 0.29 ms | 10 ms | 231 ms | |
+| One lambda chain (110 residues) | 0.29 ms | 9.7 ms | 229 ms | |
+| 200 sequencing reads | 64 ms | 2.0 s | about 45 s | 9.1 s |
 
-The model is about 100 times slower than alignment. Numbering one sequence at a time, as
-immunum does, it is about 6 times faster than the ANARCII package doing the same, and about 1.6
-times faster than the package numbering in batches of 32. The first call also loads the model
-into memory, which took about 40 ms.
+The model is about 35 times slower than alignment. Numbering one sequence at a time, as
+immunum does, it is roughly 15 to 25 times faster than the ANARCII package doing the same,
+and about 4.5 times faster than the package numbering in batches of 32. The first call also
+loads the model into memory, which took about 24 ms.
 
 These figures are from one shared machine and are indicative only. Between runs there, the
-times of immunum's two methods moved by a few percent, and the package's by up to about a third
-(36 to 53 seconds for the 200 reads one at a time). `task benchmark-anarcii-comparison` runs the
-comparison again, and `task benchmark-anarcii` measures the two methods of immunum against each
-other.
+times of immunum's two methods moved by a few percent, and the package's by up to about a
+third (36 to 53 seconds for the 200 reads one at a time), which is why the ratio against the
+package is a range. `task benchmark-anarcii-comparison` runs the comparison again, and `task
+benchmark-anarcii` measures the two methods of immunum against each other.
 
 ## Accuracy
 

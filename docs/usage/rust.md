@@ -11,7 +11,7 @@ The `immunum` crate is the core every other interface wraps. Add it with `cargo 
 | `cli` | yes | The `immunum` command-line tool (`immunum::cli`) and its `clap` dependency |
 | `python`, `polars`, `wasm` | no | The Python, Polars and WebAssembly bindings; used to build those packages |
 | `dev-tools` | no | The validation tools in `src/bin`, run from a checkout |
-| `anarcii` | no | A second numbering method, a port of the ANARCII model, for antibody chains: `Annotator::with_method`. It needs Rust 1.95 or newer; see [The ANARCII method](anarcii.md) |
+| `anarcii` | no | A second numbering method, a port of the ANARCII model, for antibody chains: `Annotator::with_method`. It needs Rust 1.95 or newer, and a project that builds unoptimised on an ARM64 processor without half-precision arithmetic needs one build setting; see [The ANARCII method](anarcii.md) |
 
 As a library dependency, leave out the CLI: `cargo add immunum --no-default-features`.
 
