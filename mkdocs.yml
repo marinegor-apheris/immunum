@@ -65,6 +65,7 @@ nav:
       - Polars: usage/polars.md
       - JavaScript: usage/javascript.md
       - Rust: usage/rust.md
+      - The ANARCII method: usage/anarcii.md
       - Errors: usage/errors.md
       - Upgrading to 2.0: usage/upgrading.md
       - Changelog: changelog.md

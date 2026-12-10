@@ -176,6 +176,48 @@ fn unknown_scheme(name: &str) -> Error {
     ))
 }
 
+/// How sequences are numbered: by alignment (the default) or by the ANARCII model. Parses
+/// case-insensitively from its name (`alignment`, `anarcii`).
+#[cfg_attr(feature = "python", pyclass(get_all))]
+#[derive(
+    Debug,
+    EnumString,
+    EnumMessage,
+    EnumIter,
+    Display,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Clone,
+    Copy,
+    Default,
+)]
+#[strum(parse_err_ty = Error, parse_err_fn = unknown_method)]
+pub enum Method {
+    /// Needleman-Wunsch alignment against an immune consensus (the default)
+    #[strum(
+        to_string = "Alignment",
+        serialize = "alignment",
+        ascii_case_insensitive
+    )]
+    #[default]
+    Alignment,
+    /// The ANARCII sequence-to-sequence model (the `anarcii` feature)
+    #[strum(to_string = "Anarcii", serialize = "anarcii", ascii_case_insensitive)]
+    Anarcii,
+}
+
+fn unknown_method(name: &str) -> Error {
+    let options: Vec<String> = Method::iter()
+        .map(|method| accepted_names(&method))
+        .collect();
+    Error::InvalidMethod(format!(
+        "unknown method '{name}' (options: {})",
+        options.join(", ")
+    ))
+}
+
 // Every name a variant parses from, as strum matches them, joined by `/` for an error message: its
 // display name first, as results report it, then the rest
 fn accepted_names<T: EnumMessage + fmt::Display>(variant: &T) -> String {
@@ -549,6 +591,30 @@ mod tests {
                 assert!(
                     message.contains(&format!("{scheme}/")),
                     "{scheme} not listed first"
+                );
+                assert!(message.contains(name), "{name} not listed");
+            }
+        }
+    }
+
+    #[test]
+    fn methods_parse_case_insensitively_and_list_the_options() {
+        for (name, method) in [
+            ("alignment", Method::Alignment),
+            ("Alignment", Method::Alignment),
+            ("anarcii", Method::Anarcii),
+            ("ANARCII", Method::Anarcii),
+        ] {
+            assert_eq!(name.parse::<Method>().unwrap(), method);
+        }
+        assert_eq!(Method::default(), Method::Alignment);
+
+        let message = "model".parse::<Method>().unwrap_err().to_string();
+        for method in Method::iter() {
+            for name in method.get_serializations() {
+                assert!(
+                    message.contains(&format!("{method}/")),
+                    "{method} not listed first"
                 );
                 assert!(message.contains(name), "{name} not listed");
             }

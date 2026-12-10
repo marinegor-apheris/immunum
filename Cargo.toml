@@ -18,6 +18,7 @@ include = [
     "src/**",
     "build.rs",
     "resources/consensus/*.csv",
+    "resources/anarcii/*",
     "/README.md",
     "/LICENSE",
     "Cargo.toml",
@@ -38,6 +39,9 @@ polars = [
     "dep:postcard",
 ]
 wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+# Numbering with the ANARCII language model (a port on Burn) as an alternative to alignment.
+# Needs Rust 1.95 or newer, unlike the rest of immunum.
+anarcii = ["dep:burn"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -48,6 +52,15 @@ strum_macros = "0.27"
 toml = { version = "0.8", optional = true }
 chrono = { version = "0.4", optional = true }
 clap = { version = "4.5.60", features = ["derive"], optional = true }
+# Pinned exactly: Burn is pre-1.0 and its kernels can change numerics between releases.
+# `ndarray` is Burn's deprecated CPU backend, kept because Burn's recommended pure-Rust CPU
+# backend `flex` cannot be built for aarch64 targets that don't enable the `fp16` target feature:
+# burn-flex 0.22.1 pulls gemm-common 0.19.0, which assembles half-precision NEON unconditionally.
+# The CubeCL `cpu` backend needs system LLVM libraries to link. Switch when upstream fixes either.
+burn = { version = "=0.22.1", default-features = false, features = [
+    "std",
+    "ndarray",
+], optional = true }
 
 pyo3 = { version = "0.25.0", features = [
     "abi3-py39",
@@ -111,3 +124,10 @@ required-features = ["dev-tools"]
 name = "speed-benchmark"
 path = "benches/speed_benchmark.rs"
 harness = false
+
+# The two numbering methods on the same sequences; `task benchmark-anarcii`
+[[bench]]
+name = "anarcii-benchmark"
+path = "benches/anarcii_benchmark.rs"
+harness = false
+required-features = ["anarcii"]

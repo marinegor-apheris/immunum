@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A second numbering method, `anarcii`: a port of the ANARCII model (Oxford Protein Informatics
+  Group), which numbers antibody chains with trained weights instead of alignment. It is off by
+  default and needs the `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and
+  the `immunum` command it installs are built with it. Choose it with `method`:
+  `Annotator(..., method="anarcii")` in Python, `method="anarcii"` on a Polars expression,
+  `--method anarcii` on the command line and `Annotator::with_method` in Rust. The documentation
+  has a page for it, "The ANARCII method".
+  - It numbers heavy, kappa and lambda chains of at most 200 residues. On every antibody sequence
+    of the validation data its chain, IMGT positions with insertion letters and numbered residues
+    equal what the ANARCII package gives, and its score is within 0.01 of the package's. Numbered
+    against the reference numberings of the validation data under IMGT, it gets 99.998% of the
+    residues right, where alignment gets 99.995%, and numbers 99.93% of the sequences exactly,
+    where alignment numbers 99.79%.
+  - Its `confidence` is the model's score divided by 30, and at most 1. The model refuses a
+    sequence that scores below 15, so with this method `min_confidence` below the default of 0.5
+    has no effect.
+  - New error kinds. When an annotator is built: `invalid_method` (an unknown method name),
+    `unsupported_method_chain` (the method for a TCR chain) and `method_unavailable` (the method
+    in a build without the feature). For a sequence: `sequence_too_long` (past the 200 residues)
+    and `chain_mismatch` (the model called a chain outside the annotator's chains). A sequence the
+    model refuses gets `low_confidence`, with the model's reason and score in the message.
+  - The weights are embedded in the binary and redistributed under ANARCII's BSD-3-Clause
+    licence; the notice is in `resources/anarcii/LICENSE-ANARCII`.
+  - `task test-anarcii` runs the tests of the feature, including the comparison with the ANARCII
+    package. `task benchmark-anarcii` measures both methods on the same sequences, `task
+    benchmark-anarcii-comparison` sets both against the ANARCII package on one core, and `task
+    benchmark-anarcii-accuracy` measures both against the reference numberings.
+
 ### Fixed
 - `immunum.polars.number` and `number_domains` use less memory. They no longer hold two strings per
   residue while a batch is numbered, so 100,000 sequences now peak at about 0.5 GB instead of 1.2 GB.

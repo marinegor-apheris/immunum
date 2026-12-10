@@ -1,4 +1,5 @@
 use postcard::{from_bytes, to_allocvec};
+use serde::Deserialize;
 
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -8,16 +9,42 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use crate::annotator::{per_domain, Annotator, NumberingResult, SegmentResult};
 use crate::error::SequenceError;
 use crate::numbering::{region_spans, SEGMENT_NAMES};
-use crate::types::scheme_supports_chain;
+use crate::scoring::ScoringMatrix;
+use crate::types::{scheme_supports_chain, Chain, Method, Scheme};
 
 create_exception!(
     immunum,
     Error,
     PyValueError,
     "immunum was set up or called wrongly, such as with an unknown chain name. `kind` names what \
-     went wrong: `invalid_chain`, `invalid_scheme`, `unsupported_chain` or \
-     `invalid_min_confidence`."
+     went wrong: `invalid_chain`, `invalid_scheme`, `unsupported_chain`, `invalid_method`, \
+     `unsupported_method_chain`, `method_unavailable` or `invalid_min_confidence`."
 );
+
+/// The annotator in a pickled state.
+///
+/// The state is a binary encoding of the annotator's fields, so one written before the
+/// numbering method existed lacks that field: such an annotator numbered by alignment.
+fn unpack(state: &[u8]) -> postcard::Result<Annotator> {
+    from_bytes(state).or_else(|error| {
+        #[derive(Deserialize)]
+        struct WithoutMethod {
+            matrices: Vec<(Chain, ScoringMatrix)>,
+            scheme: Scheme,
+            chains: Vec<Chain>,
+            min_confidence: f32,
+        }
+        from_bytes::<WithoutMethod>(state)
+            .map(|annotator| Annotator {
+                method: Method::Alignment,
+                matrices: annotator.matrices,
+                scheme: annotator.scheme,
+                chains: annotator.chains,
+                min_confidence: annotator.min_confidence,
+            })
+            .map_err(|_| error)
+    })
+}
 
 // `e` raised as `immunum.Error`, with its message and its `kind`
 fn raise(e: crate::Error) -> PyErr {
@@ -101,14 +128,20 @@ fn segment_dict(
 impl Annotator {
     // python methods
     #[new]
-    #[pyo3(signature = (chains, scheme, min_confidence=None))]
+    #[pyo3(signature = (chains, scheme, min_confidence=None, method="alignment"))]
     pub fn init(
         chains: Vec<String>,
         scheme: String,
         min_confidence: Option<f32>,
+        method: &str,
     ) -> PyResult<Self> {
-        Annotator::from_names(chains.iter().map(String::as_str), &scheme, min_confidence)
-            .map_err(raise)
+        Annotator::from_names_with_method(
+            chains.iter().map(String::as_str),
+            &scheme,
+            min_confidence,
+            method.parse().map_err(raise)?,
+        )
+        .map_err(raise)
     }
 
     #[pyo3(signature = (sequence), name = "number")]
@@ -150,12 +183,13 @@ impl Annotator {
     }
 
     pub fn __setstate__(&mut self, state: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let annotator: Annotator = from_bytes(state.as_bytes())
+        let annotator: Annotator = unpack(state.as_bytes())
             .map_err(|e| PyValueError::new_err(format!("invalid Annotator state: {e}")))?;
         self.matrices = annotator.matrices;
         self.scheme = annotator.scheme;
         self.chains = annotator.chains;
         self.min_confidence = annotator.min_confidence;
+        self.method = annotator.method;
         Ok(())
     }
 
@@ -165,14 +199,17 @@ impl Annotator {
         Ok(PyBytes::new(py, &state))
     }
 
-    pub fn __getnewargs__(&self) -> pyo3::PyResult<(Vec<String>, String)> {
+    pub fn __getnewargs__(&self) -> pyo3::PyResult<(Vec<String>, String, Option<f32>, String)> {
         Ok((
             self.chains
                 .clone()
                 .iter()
                 .map(move |s| s.to_string())
                 .collect(),
-            self.scheme.to_string().clone(),
+            self.scheme.to_string(),
+            // The minimum confidence is restored by `__setstate__`, as every field is
+            None,
+            self.method.to_string(),
         ))
     }
 }

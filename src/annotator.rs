@@ -6,7 +6,7 @@ use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
 use crate::error::{Error, Result, SequenceError};
 use crate::numbering::{apply_numbering, segment as segment_positions, SEGMENT_NAMES};
 use crate::scoring::ScoringMatrix;
-use crate::types::{Chain, Position, Scheme};
+use crate::types::{Chain, Method, Position, Scheme, TCR_CHAINS};
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -26,7 +26,8 @@ pub struct NumberingResult {
     pub cons_start: usize,
     /// Last aligned consensus position
     pub cons_end: usize,
-    /// Confidence score (normalized alignment score)
+    /// Confidence score: the normalized alignment score, or with [`Method::Anarcii`] the
+    /// model's score divided by 30. Between 0 and 1.
     pub confidence: f32,
     /// 0-based index of the first antibody residue in the query (0 when no prefix)
     pub query_start: usize,
@@ -131,7 +132,11 @@ pub fn per_domain<T>(results: Result<Vec<T>, SequenceError>) -> Vec<Result<T, Se
     }
 }
 
-/// Annotator for numbering sequences
+/// An annotator for numbering sequences.
+///
+/// It numbers with one [`Method`]: by alignment, or with the ANARCII model when built with
+/// the `anarcii` feature. [`Annotator::new`] numbers by alignment;
+/// [`Annotator::with_method`] chooses.
 #[cfg_attr(
     feature = "python",
     pyclass(name = "_Annotator", module = "immunum._internal")
@@ -143,10 +148,27 @@ pub struct Annotator {
     pub(crate) scheme: Scheme,
     pub(crate) chains: Vec<Chain>,
     pub(crate) min_confidence: f32,
+    // Defaulted, so an annotator stored as JSON before methods existed still reads back
+    #[serde(default)]
+    pub(crate) method: Method,
 }
 
 impl Annotator {
+    /// An annotator that numbers by alignment, from chains and a scheme.
     pub fn new(chains: &[Chain], scheme: Scheme, min_confidence: Option<f32>) -> Result<Self> {
+        Self::with_method(chains, scheme, min_confidence, Method::Alignment)
+    }
+
+    /// An annotator from chains, a scheme and a numbering method.
+    ///
+    /// [`Method::Anarcii`] needs the `anarcii` feature and numbers antibody chains only: a TCR
+    /// chain with it is an error, like a scheme without rules for that chain.
+    pub fn with_method(
+        chains: &[Chain],
+        scheme: Scheme,
+        min_confidence: Option<f32>,
+        method: Method,
+    ) -> Result<Self> {
         if chains.is_empty() {
             return Err(Error::InvalidChain("no chains given".to_string()));
         }
@@ -156,6 +178,14 @@ impl Annotator {
 
         for &chain in chains {
             scheme.validate_chain(chain)?;
+            if method == Method::Anarcii && TCR_CHAINS.contains(&chain) {
+                return Err(Error::UnsupportedMethodChain { method, chain });
+            }
+        }
+
+        #[cfg(not(feature = "anarcii"))]
+        if method == Method::Anarcii {
+            return Err(Error::MethodUnavailable { method });
         }
 
         let matrices = chains
@@ -168,24 +198,42 @@ impl Annotator {
             scheme,
             chains: chains.to_vec(),
             min_confidence: min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE),
+            method,
         })
     }
 
     /// An annotator from chain and scheme names, as a user writes them: see [`Chain::parse_names`]
-    /// for the chains and [`Scheme`] for the scheme.
+    /// for the chains and [`Scheme`] for the scheme. Numbers by alignment.
     pub fn from_names<'a>(
         chains: impl IntoIterator<Item = &'a str>,
         scheme: &str,
         min_confidence: Option<f32>,
     ) -> Result<Self> {
-        Self::new(
+        Self::from_names_with_method(chains, scheme, min_confidence, Method::Alignment)
+    }
+
+    /// An annotator from chain, scheme and method names, as a user writes them: see
+    /// [`Chain::parse_names`], [`Scheme`] and [`Method`].
+    pub fn from_names_with_method<'a>(
+        chains: impl IntoIterator<Item = &'a str>,
+        scheme: &str,
+        min_confidence: Option<f32>,
+        method: Method,
+    ) -> Result<Self> {
+        Self::with_method(
             &Chain::parse_names(chains)?,
             scheme.parse()?,
             min_confidence,
+            method,
         )
     }
 
-    /// Number a sequence by aligning to the configured chain types and applying the numbering scheme
+    /// How this annotator numbers sequences
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// Number a sequence with this annotator's [`Method`] and apply the numbering scheme
     pub fn number(&self, sequence: &str) -> Result<NumberingResult, SequenceError> {
         validate_sequence(sequence)?;
         Ok(self.best_domain(sequence)?.numbered_as(self.scheme))
@@ -259,9 +307,11 @@ impl Annotator {
                 domain.query_end + 1..part.end,
             ] {
                 if side.len() >= MIN_SEQUENCE_LENGTH {
-                    let next = self.aligned_domain(sequence, side.clone());
-                    if next.confidence >= self.min_confidence {
-                        found.push((next, side));
+                    // A side the model can't number simply holds no domain
+                    if let Ok(next) = self.aligned_domain(sequence, side.clone()) {
+                        if next.confidence >= self.min_confidence {
+                            found.push((next, side));
+                        }
                     }
                 }
             }
@@ -284,7 +334,7 @@ impl Annotator {
     }
 
     fn best_domain(&self, sequence: &str) -> Result<Domain, SequenceError> {
-        let domain = self.aligned_domain(sequence, 0..sequence.len());
+        let domain = self.aligned_domain(sequence, 0..sequence.len())?;
         if domain.confidence < self.min_confidence {
             return Err(SequenceError::LowConfidence {
                 confidence: domain.confidence,
@@ -294,15 +344,69 @@ impl Annotator {
         Ok(domain)
     }
 
-    // The domain of the best alignment of `sequence[part]`, whatever its confidence, placed in `sequence`
-    fn aligned_domain(&self, sequence: &str, part: Range<usize>) -> Domain {
-        let (chain, alignment) = self.get_best_alignment(&sequence[part.clone()]);
-        let confidence = if alignment.max_confidence_score > 0.0 {
-            (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        Domain::new(chain, alignment, confidence, part.start, sequence.len())
+    // The domain of `sequence[part]`, whatever its confidence, placed in `sequence`
+    fn aligned_domain(&self, sequence: &str, part: Range<usize>) -> Result<Domain, SequenceError> {
+        match self.method {
+            Method::Alignment => {
+                let (chain, alignment) = self.get_best_alignment(&sequence[part.clone()]);
+                let confidence = if alignment.max_confidence_score > 0.0 {
+                    (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Ok(Domain::new(
+                    chain,
+                    alignment,
+                    confidence,
+                    part.start,
+                    sequence.len(),
+                ))
+            }
+            Method::Anarcii => self.model_domain(sequence, part),
+        }
+    }
+
+    // The domain the model numbers in `sequence[part]`, placed in `sequence`
+    #[cfg(feature = "anarcii")]
+    fn model_domain(&self, sequence: &str, part: Range<usize>) -> Result<Domain, SequenceError> {
+        use crate::anarcii::{number, SCORE_SCALE};
+
+        let residues = &sequence[part.clone()];
+        let maximum = crate::anarcii::MAX_SEQUENCE_LENGTH;
+        if residues.len() > maximum {
+            return Err(SequenceError::SequenceTooLong {
+                length: residues.len(),
+                maximum,
+            });
+        }
+        // The model refuses a sequence whose score is below its own cut-off, whatever the
+        // annotator's minimum is
+        let numbering = number(residues).map_err(|failure| SequenceError::ModelDeclined {
+            score: failure.score,
+            reason: failure.reason,
+        })?;
+        if !self.chains.contains(&numbering.chain) {
+            return Err(SequenceError::ChainMismatch {
+                chain: numbering.chain,
+                configured: self.chains.clone(),
+            });
+        }
+        Ok(Domain::from_states(
+            numbering.chain,
+            (numbering.score / SCORE_SCALE).clamp(0.0, 1.0),
+            part.start + numbering.query_start,
+            part.start + numbering.query_end,
+            numbering.states,
+            sequence.len(),
+        ))
+    }
+
+    // Only a deserialized annotator from a build with the feature can get here
+    #[cfg(not(feature = "anarcii"))]
+    fn model_domain(&self, _sequence: &str, _part: Range<usize>) -> Result<Domain, SequenceError> {
+        Err(SequenceError::InvalidSequence(
+            "the anarcii method is not available in this build".to_string(),
+        ))
     }
 
     /// Align the sequence to all loaded chain types and return the best match
@@ -362,6 +466,37 @@ impl Domain {
             cons_start: alignment.cons_start as usize,
             cons_end: alignment.cons_end as usize,
             states: alignment.positions[alignment.query_start..=alignment.query_end].to_vec(),
+            tail_limit,
+        }
+    }
+
+    // A domain the model numbered: one state per residue from `query_start` to `query_end`, with
+    // the consensus range the states cover
+    #[cfg_attr(not(feature = "anarcii"), allow(dead_code))]
+    pub(crate) fn from_states(
+        chain: Chain,
+        confidence: f32,
+        query_start: usize,
+        query_end: usize,
+        states: Vec<AlignedPosition>,
+        tail_limit: usize,
+    ) -> Self {
+        debug_assert_eq!(states.len(), query_end + 1 - query_start);
+        let mut cons = states.iter().filter_map(|state| match state {
+            AlignedPosition::Aligned(position) => Some(*position as usize),
+            AlignedPosition::Insertion() => None,
+        });
+        let cons_start = cons.next().unwrap_or(1);
+        let cons_end = cons.next_back().unwrap_or(cons_start);
+
+        Self {
+            chain,
+            confidence,
+            query_start,
+            query_end,
+            cons_start,
+            cons_end,
+            states,
             tail_limit,
         }
     }
@@ -501,6 +636,38 @@ mod tests {
     fn test_create_annotator_with_chains() {
         let annotator = Annotator::new(&[Chain::IGH, Chain::IGK], Scheme::IMGT, None).unwrap();
         assert_eq!(annotator.matrices.len(), 2);
+    }
+
+    #[test]
+    fn the_method_defaults_to_alignment() {
+        let annotator = Annotator::new(&[Chain::IGH], Scheme::IMGT, None).unwrap();
+        assert_eq!(annotator.method(), Method::Alignment);
+    }
+
+    #[test]
+    fn an_annotator_saved_before_methods_deserializes_as_alignment() {
+        let json = r#"{"matrices":[],"scheme":"IMGT","chains":[],"min_confidence":0.5}"#;
+        let annotator: Annotator = serde_json::from_str(json).unwrap();
+        assert_eq!(annotator.method(), Method::Alignment);
+    }
+
+    #[test]
+    fn the_anarcii_method_rejects_tcr_chains() {
+        for &chain in TCR_CHAINS {
+            assert!(matches!(
+                Annotator::with_method(&[chain], Scheme::IMGT, None, Method::Anarcii),
+                Err(Error::UnsupportedMethodChain { .. })
+            ));
+        }
+    }
+
+    #[cfg(not(feature = "anarcii"))]
+    #[test]
+    fn the_anarcii_method_needs_its_feature() {
+        assert!(matches!(
+            Annotator::with_method(&[Chain::IGH], Scheme::IMGT, None, Method::Anarcii),
+            Err(Error::MethodUnavailable { .. })
+        ));
     }
 
     // The range was only checked by the Python wrapper; JavaScript, Polars and the CLI accepted any value.

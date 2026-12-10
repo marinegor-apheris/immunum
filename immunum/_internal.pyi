@@ -13,6 +13,7 @@ class _Annotator:
         chains: list[str],
         scheme: str,
         min_confidence: float | None = None,
+        method: str = "alignment",
     ) -> None:
         """Create an _Annotator for the given chains and numbering scheme.
 
@@ -26,6 +27,7 @@ class _Annotator:
                 TCR chains.
             min_confidence: Minimum confidence score (0.0–1.0) below which
                 sequences are treated as unrecognized.
+            method: Numbering backend, ``"alignment"`` or ``"anarcii"``.
         """
         ...
     def number(self, sequence: str): ...

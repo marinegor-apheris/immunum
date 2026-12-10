@@ -88,9 +88,13 @@ class SegmentationResult:
     error_kind: Optional[str]
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
-    letter), ``"low_confidence"`` (no alignment reached ``min_confidence``) or, from
-    ``segment_domains`` only, ``"domain_too_short"`` (the best alignment is confident but
-    too short to be a domain)."""
+    letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
+    the ``anarcii`` method, also when the model's own score is below its cut-off or its
+    output is no numbering), or, from ``segment_domains`` only, ``"domain_too_short"``
+    (the best result is confident but too short to be a domain). With the ``anarcii``
+    method, ``"sequence_too_long"`` (longer than the 200 residues the model reads) and
+    ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
+    possible."""
 
     def as_dict(self) -> dict[str, Optional[str]]:
         """Map each region name to its residues, in sequence order.
@@ -164,9 +168,13 @@ class NumberingResult:
     error_kind: Optional[str]
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
-    letter), ``"low_confidence"`` (no alignment reached ``min_confidence``) or, from
-    ``number_domains`` only, ``"domain_too_short"`` (the best alignment is confident but
-    too short to be a domain)."""
+    letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
+    the ``anarcii`` method, also when the model's own score is below its cut-off or its
+    output is no numbering), or, from ``number_domains`` only, ``"domain_too_short"``
+    (the best result is confident but too short to be a domain). With the ``anarcii``
+    method, ``"sequence_too_long"`` (longer than the 200 residues the model reads) and
+    ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
+    possible."""
 
 
 class Annotator:
@@ -200,17 +208,29 @@ class Annotator:
             Note: only IMGT supports TCR chains. Kabat, Chothia, Martin and AHo are
             restricted to antibody chains (IGH, IGK, IGL).
 
-        min_confidence: Minimum alignment confidence threshold in the range ``[0, 1]``.
-            Sequences scoring below this value get a result with ``error`` set and
-            ``error_kind`` ``"low_confidence"``. Defaults to ``0.5``, which filters
-            non-immunoglobulin sequences while retaining all validated antibody
-            sequences. Pass ``0.0`` to disable filtering.
+        min_confidence: Minimum confidence threshold in the range ``[0, 1]``. Sequences
+            scoring below this value get a result with ``error`` set and ``error_kind``
+            ``"low_confidence"``. Defaults to ``0.5``, which filters non-immunoglobulin
+            sequences while retaining all validated antibody sequences. Pass ``0.0`` to
+            disable filtering.
+
+        method: How sequences are numbered, either ``"alignment"`` (the default,
+            Needleman-Wunsch alignment against an immune consensus) or ``"anarcii"``
+            (the ANARCII sequence-to-sequence model). ``"anarcii"`` needs a build with
+            the ``anarcii`` feature and numbers antibody chains only. It reads at most
+            200 residues: a longer sequence gets ``error_kind``
+            ``"sequence_too_long"``. Its confidence is the model's score divided by 30,
+            at most 1, so the default ``min_confidence`` of 0.5 is the model's own
+            cut-off, and values below 0.5 have no effect.
 
     Raises:
         immunum.Error: A ``ValueError`` raised when the arguments are wrong. Its
             ``kind`` attribute names what went wrong: ``"invalid_chain"`` (an unknown
-            chain, or no chains), ``"invalid_scheme"``, ``"unsupported_chain"`` (a
-            non-IMGT scheme for TCR chains) or ``"invalid_min_confidence"``.
+            chain, or no chains), ``"invalid_scheme"``, ``"invalid_method"``,
+            ``"unsupported_chain"`` (a non-IMGT scheme for TCR chains),
+            ``"unsupported_method_chain"`` (the ``anarcii`` method for TCR chains),
+            ``"method_unavailable"`` (the ``anarcii`` method in a build without the
+            feature) or ``"invalid_min_confidence"``.
     """
 
     def __init__(
@@ -218,9 +238,13 @@ class Annotator:
         chains: list[str],
         scheme: str,
         min_confidence: float | None = None,
+        method: str = "alignment",
     ):
         self._annotator = _Annotator(
-            chains=chains, scheme=scheme, min_confidence=min_confidence
+            chains=chains,
+            scheme=scheme,
+            min_confidence=min_confidence,
+            method=method,
         )
 
     def number(self, sequence: str) -> NumberingResult:

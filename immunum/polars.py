@@ -28,6 +28,7 @@ def _plugin(
     chains: list[str] | None,
     scheme: str | None,
     min_confidence: float | None,
+    method: str | None,
     annotator: Annotator | None,
 ) -> pl.Expr:
     """The plugin `function` with `annotator`, or with one built from the names now.
@@ -36,14 +37,20 @@ def _plugin(
     when the query runs.
     """
     if annotator is not None:
-        if chains is not None or scheme is not None or min_confidence is not None:
+        if (
+            chains is not None
+            or scheme is not None
+            or min_confidence is not None
+            or method is not None
+        ):
             raise TypeError(
-                "pass either `annotator` or `chains`, `scheme` and `min_confidence`, not both"
+                "pass either `annotator` or `chains`, `scheme`, `min_confidence` and "
+                "`method`, not both"
             )
     elif chains is None or scheme is None:
         raise TypeError("pass `chains` and `scheme`, or a prebuilt `annotator`")
     else:
-        annotator = Annotator(chains, scheme, min_confidence)
+        annotator = Annotator(chains, scheme, min_confidence, method or "alignment")
     return register_plugin_function(
         args=[expr],
         plugin_path=LIB,
@@ -59,6 +66,7 @@ def number(
     chains: list[str] | None = None,
     scheme: str | None = None,
     min_confidence: float | None = None,
+    method: str | None = None,
     annotator: Annotator | None = None,
 ) -> pl.Expr:
     """Number sequences as a Polars expression.
@@ -67,7 +75,7 @@ def number(
     `numbering` (a list of `{position, residue}` structs), `query_start`, `query_end`, `error`
     and `error_kind`. On failure, `error` and `error_kind` are set and every other field is null.
 
-    Pass either `chains` and `scheme` (and optionally `min_confidence`), or a prebuilt
+    Pass either `chains` and `scheme` (and optionally `min_confidence` and `method`), or a prebuilt
     `annotator`; both give the same result and run as fast. Either way the names are checked
     when the expression is built, so a bad one raises `immunum.Error` straight away.
 
@@ -165,17 +173,20 @@ def number(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
+        method (str | None, optional): numbering backend, ``"alignment"`` or
+            ``"anarcii"``, as for `Annotator`. Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
-            `chains`, `scheme` and `min_confidence`.
+            `chains`, `scheme`, `min_confidence` and `method`.
 
     Returns:
         A struct expression with the fields above, every one null for a null sequence.
 
     Raises:
-        immunum.Error: If `chains`, `scheme` or `min_confidence` is wrong, as for `Annotator`.
+        immunum.Error: If `chains`, `scheme`, `min_confidence` or `method` is wrong, as for
+            `Annotator`.
         TypeError: If both or neither of `annotator` and the names are given.
     """
-    return _plugin(expr, "numbering", chains, scheme, min_confidence, annotator)
+    return _plugin(expr, "numbering", chains, scheme, min_confidence, method, annotator)
 
 
 def number_domains(
@@ -184,6 +195,7 @@ def number_domains(
     chains: list[str] | None = None,
     scheme: str | None = None,
     min_confidence: float | None = None,
+    method: str | None = None,
     annotator: Annotator | None = None,
 ) -> pl.Expr:
     """Number every variable domain in each sequence, such as both domains of an scFv.
@@ -252,17 +264,22 @@ def number_domains(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
+        method (str | None, optional): numbering backend, ``"alignment"`` or
+            ``"anarcii"``, as for `Annotator`. Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
-            `chains`, `scheme` and `min_confidence`.
+            `chains`, `scheme`, `min_confidence` and `method`.
 
     Returns:
         A list-of-struct expression with one struct per domain; null for a null sequence.
 
     Raises:
-        immunum.Error: If `chains`, `scheme` or `min_confidence` is wrong, as for `Annotator`.
+        immunum.Error: If `chains`, `scheme`, `min_confidence` or `method` is wrong, as for
+            `Annotator`.
         TypeError: If both or neither of `annotator` and the names are given.
     """
-    return _plugin(expr, "number_domains", chains, scheme, min_confidence, annotator)
+    return _plugin(
+        expr, "number_domains", chains, scheme, min_confidence, method, annotator
+    )
 
 
 def segment(
@@ -271,6 +288,7 @@ def segment(
     chains: list[str] | None = None,
     scheme: str | None = None,
     min_confidence: float | None = None,
+    method: str | None = None,
     annotator: Annotator | None = None,
 ) -> pl.Expr:
     """Split sequences into FR/CDR regions as a Polars expression.
@@ -336,17 +354,22 @@ def segment(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
+        method (str | None, optional): numbering backend, ``"alignment"`` or
+            ``"anarcii"``, as for `Annotator`. Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
-            `chains`, `scheme` and `min_confidence`.
+            `chains`, `scheme`, `min_confidence` and `method`.
 
     Returns:
         A struct expression with the regions above, every field null for a null sequence.
 
     Raises:
-        immunum.Error: If `chains`, `scheme` or `min_confidence` is wrong, as for `Annotator`.
+        immunum.Error: If `chains`, `scheme`, `min_confidence` or `method` is wrong, as for
+            `Annotator`.
         TypeError: If both or neither of `annotator` and the names are given.
     """
-    return _plugin(expr, "segmentation", chains, scheme, min_confidence, annotator)
+    return _plugin(
+        expr, "segmentation", chains, scheme, min_confidence, method, annotator
+    )
 
 
 def segment_domains(
@@ -355,6 +378,7 @@ def segment_domains(
     chains: list[str] | None = None,
     scheme: str | None = None,
     min_confidence: float | None = None,
+    method: str | None = None,
     annotator: Annotator | None = None,
 ) -> pl.Expr:
     """Split every variable domain in each sequence into FR/CDR regions.
@@ -415,17 +439,22 @@ def segment_domains(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
+        method (str | None, optional): numbering backend, ``"alignment"`` or
+            ``"anarcii"``, as for `Annotator`. Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
-            `chains`, `scheme` and `min_confidence`.
+            `chains`, `scheme`, `min_confidence` and `method`.
 
     Returns:
         A list-of-struct expression with one struct per domain; null for a null sequence.
 
     Raises:
-        immunum.Error: If `chains`, `scheme` or `min_confidence` is wrong, as for `Annotator`.
+        immunum.Error: If `chains`, `scheme`, `min_confidence` or `method` is wrong, as for
+            `Annotator`.
         TypeError: If both or neither of `annotator` and the names are given.
     """
-    return _plugin(expr, "segment_domains", chains, scheme, min_confidence, annotator)
+    return _plugin(
+        expr, "segment_domains", chains, scheme, min_confidence, method, annotator
+    )
 
 
 def numbering_method(expr: IntoExprColumn, *, annotator: Annotator) -> pl.Expr:

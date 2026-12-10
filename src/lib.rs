@@ -6,6 +6,10 @@
 //! Chain type is detected automatically by aligning against all requested chains and
 //! selecting the best match.
 //!
+//! With the `anarcii` feature, an annotator can also number antibody chains with a port of
+//! the ANARCII sequence-to-sequence model: see [`Method`] and [`Annotator::with_method`].
+//! Both methods produce IMGT positions, which every numbering scheme is then derived from.
+//!
 //! # Supported chains and schemes
 //!
 //! | Chain | Type | Schemes |
@@ -45,6 +49,7 @@
 //! - [`Position`] — a position such as `111` or `111A`
 //! - [`Chain`] — chain type (`IGH`, `IGK`, `IGL`, `TRA`, `TRB`, `TRG`, `TRD`)
 //! - [`Scheme`] — numbering scheme (`IMGT`, `Kabat`, `Chothia`, `Martin` or `Aho`)
+//! - [`Method`] — numbering backend (`Alignment` or `Anarcii`)
 //! - [`Error`] — a setup mistake, such as an unknown chain name; [`SequenceError`] — a sequence
 //!   that couldn't be numbered
 //!
@@ -58,6 +63,7 @@
 //! - `cli` — the `immunum` command line (`cli` feature)
 //! - [`types`] — core domain types
 //! - [`error`] — error types
+//! - `anarcii` — the language-model numbering backend (`anarcii` feature)
 
 pub mod alignment;
 pub mod annotator;
@@ -85,12 +91,18 @@ pub use annotator::{
 };
 pub use error::{Error, Result, SequenceError};
 pub use scoring::ScoringMatrix;
-pub use types::{scheme_supports_chain, Chain, Insertion, NumberingRule, Position, Region, Scheme};
+pub use types::{
+    scheme_supports_chain, Chain, Insertion, Method, NumberingRule, Position, Region, Scheme,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{read_fasta, read_input, NumberedRecord, OutputFormat, Record, SegmentedRecord};
 #[cfg(not(target_arch = "wasm32"))]
 pub use validation::{load_validation_csv, validate_entry, ValidationEntry, ValidationResult};
+
+/// The ANARCII language-model numbering backend (`anarcii` feature)
+#[cfg(feature = "anarcii")]
+pub(crate) mod anarcii;
 
 #[cfg(any(feature = "python", feature = "polars"))]
 mod python;

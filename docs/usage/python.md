@@ -13,6 +13,7 @@ from immunum import Annotator
 antibodies = Annotator(chains=["H", "K", "L"], scheme="imgt")
 same = Annotator(chains=["ig"], scheme="IMGT")              # a group, any case
 tcrs = Annotator(chains=["tcr"], scheme="imgt", min_confidence=0.6)
+with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii")
 ```
 
 - `chains`: the chains each sequence is scored against; the best match wins. Codes (`"H"`), names
@@ -21,9 +22,11 @@ tcrs = Annotator(chains=["tcr"], scheme="imgt", min_confidence=0.6)
   you expect.
 - `scheme`: `"imgt"`, `"kabat"`, `"chothia"`, `"martin"` or `"aho"`, or their first letter. Only
   IMGT numbers TCR chains; see [Numbering schemes](../concepts.md#numbering-schemes).
-- `min_confidence`: sequences whose best alignment scores below it, `0.5` by default, get a
+- `min_confidence`: sequences whose best score falls below it, `0.5` by default, get a
   `low_confidence` result instead of a numbering. `0.0` turns the check off; see
   [Confidence](../concepts.md#confidence).
+- `method`: `"alignment"`, the default, or `"anarcii"` to number antibody chains with the ANARCII
+  model instead; see [The ANARCII method](anarcii.md).
 
 ## Numbering
 

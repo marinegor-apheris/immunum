@@ -477,10 +477,15 @@ class TestErrorCases:
         assert issubclass(immunum.Error, ValueError)
         assert immunum.Error.__module__ == "immunum"
 
-    @pytest.mark.parametrize("case", ERROR_CASES["setup"])
+    @pytest.mark.parametrize("case", ERROR_CASES["setup"] + ERROR_CASES["method_setup"])
     def test_setup_raises(self, case):
         with pytest.raises(immunum.Error) as raised:
-            immunum.Annotator(case["chains"], case["scheme"], case["min_confidence"])
+            immunum.Annotator(
+                case["chains"],
+                case["scheme"],
+                case["min_confidence"],
+                case.get("method", "alignment"),
+            )
         assert isinstance(raised.value, ValueError)
         assert raised.value.kind == case["kind"]
         assert str(raised.value) == case["message"]
@@ -534,3 +539,90 @@ class TestErrorCases:
     def test_a_domain_error_numbers_fine_on_its_own(self, case, method):
         annotator = immunum.Annotator(case["chains"], case["scheme"])
         assert getattr(annotator, method)(case["sequence"]).error is None
+
+
+# What the ANARCII release numbered for a few sequences, as scripts/anarcii_golden.py
+# wrote it
+ANARCII_GOLDEN = [
+    json.loads(line)
+    for line in (Path(__file__).parent.parent / "fixtures" / "anarcii_golden.jsonl")
+    .read_text()
+    .splitlines()
+]
+
+
+@pytest.fixture(scope="class")
+def anarcii():
+    """An annotator on the `anarcii` method, or a skip in a build without the feature."""
+    try:
+        return immunum.Annotator(AB_CHAINS, "IMGT", method="anarcii")
+    except immunum.Error as error:
+        if error.kind == "method_unavailable":
+            pytest.skip("this build was made without the `anarcii` feature")
+        raise
+
+
+class TestAnarciiMethod:
+    """The `anarcii` method through the Python interface, against the reference."""
+
+    def test_the_method_name_is_case_insensitive(self):
+        for method in ["Anarcii", "ANARCII"]:
+            assert immunum.Annotator(AB_CHAINS, "imgt", method=method) is not None
+
+    def test_a_sequence_is_numbered_like_the_reference(self, anarcii):
+        for case in ANARCII_GOLDEN:
+            result = anarcii.number(case["sequence"])
+            if case["error"] is not None:
+                # The reference's score is in the message
+                assert result.chain is None and result.numbering is None
+                assert result.error_kind == "low_confidence"
+                assert f"{case['score']:.2f}" in result.error
+                continue
+            assert result.error is None, case["name"]
+            assert result.chain == case["chain"], case["name"]
+            assert result.scheme == "IMGT"
+            assert (result.query_start, result.query_end) == (
+                case["query_start"],
+                case["query_end"],
+            ), case["name"]
+            assert result.numbering == {
+                label: residue for label, residue in case["numbering"] if residue != "-"
+            }, case["name"]
+            # The confidence is the score over 30, and stops at 1
+            assert abs(result.confidence - min(case["score"] / 30.0, 1.0)) < 0.001, (
+                case["name"]
+            )
+
+    def test_regions_rebuild_the_sequence(self, anarcii):
+        numbered = next(case for case in ANARCII_GOLDEN if case["error"] is None)
+        segments = anarcii.segment(numbered["sequence"])
+        assert "".join(segments.as_dict().values()) == numbered["sequence"]
+        assert segments.cdr3
+
+    def test_a_long_sequence_is_reported_as_too_long(self, anarcii):
+        numbered = next(case for case in ANARCII_GOLDEN if case["error"] is None)
+        sequence = numbered["sequence"] + "G" * (201 - len(numbered["sequence"]))
+
+        result = anarcii.number(sequence)
+
+        assert result.error_kind == "sequence_too_long"
+        assert result.numbering is None
+        [domain] = anarcii.number_domains(sequence)
+        assert domain.error_kind == "sequence_too_long"
+
+    def test_a_chain_that_was_not_asked_for_is_reported(self):
+        kappa = next(case for case in ANARCII_GOLDEN if case["chain"] == "K")
+        heavy_only = immunum.Annotator(["H"], "imgt", method="anarcii")
+
+        result = heavy_only.number(kappa["sequence"])
+
+        assert result.error_kind == "chain_mismatch"
+        assert "K" in result.error
+
+    def test_pickle_keeps_the_method(self, anarcii):
+        re_annotator = pickle.loads(pickle.dumps(anarcii))
+        numbered = next(case for case in ANARCII_GOLDEN if case["error"] is None)
+
+        assert re_annotator.number(numbered["sequence"]) == anarcii.number(
+            numbered["sequence"]
+        )

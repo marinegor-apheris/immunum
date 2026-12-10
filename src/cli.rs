@@ -40,6 +40,9 @@ struct AnnotateArgs {
     /// Chain filter: h,k,l,a,b,g,d or groups: ig, tcr, all
     #[arg(short, long, default_value = "ig")]
     chain: String,
+    /// Numbering method: alignment, or anarcii (needs a build with the `anarcii` feature)
+    #[arg(short, long, default_value = "alignment")]
+    method: String,
     /// Output format: tsv, json, jsonl
     #[arg(short, long, default_value = "tsv")]
     format: String,
@@ -118,10 +121,15 @@ impl Run {
             ));
         }
 
-        let annotator = Annotator::from_names(
+        let method: crate::Method = args
+            .method
+            .parse()
+            .map_err(|e: crate::Error| e.to_string())?;
+        let annotator = Annotator::from_names_with_method(
             args.chain.split(','),
             &args.scheme,
             Some(args.min_confidence),
+            method,
         )
         .map_err(|e| e.to_string())?;
         let format = OutputFormat::from_str(&args.format)?;

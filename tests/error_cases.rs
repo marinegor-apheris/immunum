@@ -20,16 +20,23 @@ fn str_list(value: &Value) -> Vec<&str> {
 }
 
 fn annotator(case: &Value) -> Result<Annotator, immunum::Error> {
-    Annotator::from_names(
-        str_list(&case["chains"]),
-        case["scheme"].as_str().unwrap(),
-        case["min_confidence"].as_f64().map(|c| c as f32),
-    )
+    let chains = str_list(&case["chains"]);
+    let scheme = case["scheme"].as_str().unwrap();
+    let min_confidence = case["min_confidence"].as_f64().map(|c| c as f32);
+    match case["method"].as_str() {
+        // Only the cases that name a method pass one; the others take the default
+        Some(method) => method.parse().and_then(|method| {
+            Annotator::from_names_with_method(chains, scheme, min_confidence, method)
+        }),
+        None => Annotator::from_names(chains, scheme, min_confidence),
+    }
 }
 
 #[test]
 fn setup_errors() {
-    for case in cases("setup") {
+    let mut all = cases("setup");
+    all.extend(cases("method_setup"));
+    for case in all {
         let error = annotator(&case).err().expect("setup should fail");
         assert_eq!(error.kind(), case["kind"], "{case}");
         assert_eq!(error.to_string(), case["message"], "{case}");

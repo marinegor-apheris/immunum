@@ -1,2 +1,5 @@
 # LF in every checkout, so Windows CI reads the fixtures byte for byte as Linux and macOS do
 * text=auto eol=lf
+
+# Model weights: raw float32 data, never line-ending converted
+resources/anarcii/*.f32 binary
