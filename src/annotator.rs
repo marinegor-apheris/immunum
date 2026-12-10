@@ -362,14 +362,21 @@ impl Annotator {
                     sequence.len(),
                 ))
             }
-            Method::Anarcii | Method::AnarciiLegacy => self.model_domain(sequence, part),
+            Method::Anarcii | Method::AnarciiLegacy => {
+                self.model_domain(sequence, part, self.method)
+            }
         }
     }
 
     // The domain the model numbers in `sequence[part]`, placed in `sequence`
     #[cfg(feature = "anarcii")]
-    fn model_domain(&self, sequence: &str, part: Range<usize>) -> Result<Domain, SequenceError> {
-        use crate::anarcii::{number, SCORE_SCALE};
+    fn model_domain(
+        &self,
+        sequence: &str,
+        part: Range<usize>,
+        method: Method,
+    ) -> Result<Domain, SequenceError> {
+        use crate::anarcii::{align, number, SCORE_SCALE};
 
         let residues = &sequence[part.clone()];
         let maximum = crate::anarcii::MAX_SEQUENCE_LENGTH;
@@ -379,9 +386,13 @@ impl Annotator {
                 maximum,
             });
         }
-        // The model refuses a sequence whose score is below its own cut-off, whatever the
-        // annotator's minimum is
-        let numbering = number(residues).map_err(|failure| SequenceError::ModelDeclined {
+        // `anarcii_legacy` keeps the model's own rule on the score, which refuses a sequence
+        // whatever the annotator's minimum is. `anarcii` leaves the score to the minimum.
+        let numbering = match method {
+            Method::AnarciiLegacy => number(residues),
+            _ => align(residues),
+        }
+        .map_err(|failure| SequenceError::ModelDeclined {
             score: failure.score,
             reason: failure.reason,
         })?;
@@ -403,7 +414,12 @@ impl Annotator {
 
     // Only a deserialized annotator from a build with the feature can get here
     #[cfg(not(feature = "anarcii"))]
-    fn model_domain(&self, _sequence: &str, _part: Range<usize>) -> Result<Domain, SequenceError> {
+    fn model_domain(
+        &self,
+        _sequence: &str,
+        _part: Range<usize>,
+        _method: Method,
+    ) -> Result<Domain, SequenceError> {
         Err(SequenceError::InvalidSequence(
             "the anarcii method is not available in this build".to_string(),
         ))

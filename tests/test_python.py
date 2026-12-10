@@ -573,10 +573,10 @@ class TestAnarciiMethod:
         for case in ANARCII_GOLDEN:
             result = anarcii.number(case["sequence"])
             if case["error"] is not None:
-                # The reference's score is in the message
+                # A sequence the reference refuses is refused: by the default minimum
+                # confidence, or by the legacy method's own rule
                 assert result.chain is None and result.numbering is None
                 assert result.error_kind == "low_confidence"
-                assert f"{case['score']:.2f}" in result.error
                 continue
             assert result.error is None, case["name"]
             assert result.chain == case["chain"], case["name"]
@@ -634,3 +634,28 @@ class TestAnarciiMethod:
         assert numbered
         for case in numbered:
             assert legacy.number(case["sequence"]) == current.number(case["sequence"])
+
+    def test_the_legacy_cut_off_applies_whatever_the_minimum(self):
+        refused = next(case for case in ANARCII_GOLDEN if case["error"] is not None)
+        legacy = immunum.Annotator(
+            AB_CHAINS, "imgt", min_confidence=0.0, method="anarcii_legacy"
+        )
+
+        result = legacy.number(refused["sequence"])
+
+        assert result.error_kind == "low_confidence"
+        assert f"{refused['score']:.2f}" in result.error
+
+    def test_the_minimum_confidence_decides_for_an_unsure_model(self):
+        refused = next(case for case in ANARCII_GOLDEN if case["error"] is not None)
+        strict = immunum.Annotator(AB_CHAINS, "imgt", method="anarcii")
+        assert strict.number(refused["sequence"]).error_kind == "low_confidence"
+
+        lenient = immunum.Annotator(
+            AB_CHAINS, "imgt", min_confidence=0.0, method="anarcii"
+        )
+        result = lenient.number(refused["sequence"])
+
+        assert result.error is None
+        assert result.chain == "H"
+        assert 0.0 < result.confidence < 0.5

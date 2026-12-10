@@ -78,6 +78,29 @@ pub(crate) fn number(
     predicted: &[u16],
     top_logits: &[f32],
 ) -> Result<Numbering, Failure> {
+    build(src, predicted, top_logits, true)
+}
+
+/// The same numbering without the reference's rules on the score. A low score is no failure
+/// here: the score is still reported, and the annotator compares the confidence it gives with
+/// its own minimum. What is still a failure is an output that is no numbering, such as no
+/// chain call, a position numbered twice, or no position at all.
+pub(crate) fn align(
+    src: &[u16],
+    predicted: &[u16],
+    top_logits: &[f32],
+) -> Result<Numbering, Failure> {
+    build(src, predicted, top_logits, false)
+}
+
+// `refuse_low_scores` is the difference between `number` and `align`: whether the reference's
+// rules on the score refuse the sequence.
+fn build(
+    src: &[u16],
+    predicted: &[u16],
+    top_logits: &[f32],
+    refuse_low_scores: bool,
+) -> Result<Numbering, Failure> {
     // The model writes one token per decode step: the chain call plus one label per source
     // token, each with its top logit.
     if src.len() < 2 || predicted.len() != src.len() || top_logits.len() != predicted.len() {
@@ -112,18 +135,29 @@ pub(crate) fn number(
     // `<EOS>`. Both are kept, so the score is the reference's to the last digit.
     let mut score_sum = 0.0;
     let mut numbered = 0;
+    let mut positions = 0;
     for index in 1..eos_position {
         if counts_toward_score(predicted[index - 1]) {
             score_sum += top_logits[index];
             numbered += 1;
         }
+        if matches!(
+            OutputToken::from_id(predicted[index - 1]),
+            Some(OutputToken::Position(_))
+        ) {
+            positions += 1;
+        }
     }
+    // The reference gives a score of 0 to a numbering with too few counted steps. Without its
+    // rules, the mean is reported whatever the count, as long as there is one.
     let score = if numbered >= MIN_NUMBERED {
         score_sum / numbered as f32
-    } else {
+    } else if refuse_low_scores || numbered == 0 {
         0.0
+    } else {
+        score_sum / numbered as f32
     };
-    if score < CUTOFF_SCORE {
+    if refuse_low_scores && score < CUTOFF_SCORE {
         return Err(Failure {
             score,
             reason: if numbered >= MIN_NUMBERED {
@@ -132,6 +166,14 @@ pub(crate) fn number(
                 "Less than 50 non insertion residues numbered."
             }
             .to_string(),
+        });
+    }
+    // The walk below needs one numbered position to start from. The reference never gets here
+    // without one, because its rules on the score refuse such an output first.
+    if !refuse_low_scores && positions == 0 {
+        return Err(Failure {
+            score,
+            reason: "Model predicted no position.".to_string(),
         });
     }
 
@@ -743,6 +785,65 @@ mod tests {
         );
     }
 
+    // Without the reference's rules on the score, a sequence the reference refuses is
+    // numbered, with the score it got.
+    #[test]
+    fn align_numbers_what_the_reference_refuses_on_the_score() {
+        let sequence = "A".repeat(60);
+        let src = encode(&sequence);
+        let labels: Vec<OutputToken> = (1..=60).map(OutputToken::Position).collect();
+        let tokens = predicted(OutputToken::Chain(ChainLetter::H), &labels, &src);
+
+        let failure = number(&src, &tokens, &logits(src.len(), 5.0)).expect_err("refused");
+        assert_eq!(failure.reason, "Score less than cut off.");
+        let numbering = align(&src, &tokens, &logits(src.len(), 5.0)).expect("numbered");
+        assert_eq!(numbering.score, 5.0);
+        assert_eq!(numbering.query_end, 59);
+    }
+
+    // A short numbering gets the mean of its logits as its score, not the reference's 0
+    #[test]
+    fn align_scores_a_short_numbering() {
+        let sequence = "A".repeat(40);
+        let src = encode(&sequence);
+        let labels: Vec<OutputToken> = (1..=40).map(OutputToken::Position).collect();
+        let tokens = predicted(OutputToken::Chain(ChainLetter::H), &labels, &src);
+
+        let failure = number(&src, &tokens, &logits(src.len(), 20.0)).expect_err("refused");
+        assert_eq!(failure.score, 0.0);
+        let numbering = align(&src, &tokens, &logits(src.len(), 20.0)).expect("numbered");
+        assert_eq!(numbering.score, 20.0);
+        assert_eq!(numbering.query_end, 39);
+    }
+
+    // What is still a failure without the rules: an output that is no numbering
+    #[test]
+    fn align_still_refuses_a_duplicate_position() {
+        let sequence = "A".repeat(56);
+        let src = encode(&sequence);
+        let mut labels: Vec<OutputToken> = (1..=54).map(OutputToken::Position).collect();
+        labels.push(OutputToken::Position(27));
+        labels.push(OutputToken::Position(55));
+        let tokens = predicted(OutputToken::Chain(ChainLetter::H), &labels, &src);
+
+        let failure = align(&src, &tokens, &logits(src.len(), 20.0)).expect_err("a duplicate");
+
+        assert_eq!(failure.reason, "Model predicted duplicate numbers");
+    }
+
+    #[test]
+    fn align_refuses_an_output_without_a_position() {
+        let sequence = "A".repeat(60);
+        let src = encode(&sequence);
+        let labels = vec![OutputToken::Skip; 60];
+        let tokens = predicted(OutputToken::Chain(ChainLetter::H), &labels, &src);
+
+        let failure = align(&src, &tokens, &logits(src.len(), 20.0)).expect_err("no position");
+
+        assert_eq!(failure.reason, "Model predicted no position.");
+        assert_eq!(failure.score, 20.0);
+    }
+
     #[test]
     fn a_low_score_fails_with_the_score_carried() {
         let sequence = "A".repeat(60);
@@ -786,7 +887,11 @@ mod tests {
         // The chain call is at target index 1, positions 1 to 50 at 2 to 51 and positions
         // 51 to 60 at 55 to 64: the logits of steps 1 to 51 and 55 to 64
         let expected = ((1..=51).chain(55..=64)).sum::<usize>() as f32 / 61.0;
-        assert!((numbering.score - expected).abs() < 1e-4, "{}", numbering.score);
+        assert!(
+            (numbering.score - expected).abs() < 1e-4,
+            "{}",
+            numbering.score
+        );
     }
 
     #[test]
@@ -800,8 +905,8 @@ mod tests {
         let src = encode(&"A".repeat(48));
         let labels: Vec<OutputToken> = (1..=48).map(OutputToken::Position).collect();
         let tokens = predicted(OutputToken::Chain(ChainLetter::H), &labels, &src);
-        let failure = number(&src, &tokens, &logits(src.len(), 20.0))
-            .expect_err("49 counted steps");
+        let failure =
+            number(&src, &tokens, &logits(src.len(), 20.0)).expect_err("49 counted steps");
         assert_eq!(
             failure.reason,
             "Less than 50 non insertion residues numbered."

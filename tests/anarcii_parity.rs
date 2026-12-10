@@ -119,7 +119,7 @@ impl Golden {
     }
 }
 
-/// Both methods that number with the model. They number identically.
+/// Both methods that number with the model.
 const MODEL_METHODS: [Method; 2] = [Method::Anarcii, Method::AnarciiLegacy];
 
 fn annotator(method: Method) -> Annotator {
@@ -304,10 +304,10 @@ fn a_chain_the_annotator_was_not_asked_for_is_reported() {
     }
 }
 
-/// The model's own cut-off refuses a sequence whatever `min_confidence` is, and the error
-/// carries the score it gave.
+/// `anarcii_legacy` keeps the model's own cut-off, which refuses a sequence whatever
+/// `min_confidence` is. The error carries the score the model gave.
 #[test]
-fn the_model_cut_off_applies_below_the_default_confidence() {
+fn the_legacy_cut_off_applies_whatever_the_minimum() {
     let records = read_golden(&golden_path());
     let refused = records
         .iter()
@@ -315,15 +315,79 @@ fn the_model_cut_off_applies_below_the_default_confidence() {
         .unwrap();
     assert!(refused.score < 15.0, "{}", refused.name);
 
-    for method in MODEL_METHODS {
-        let lenient =
-            Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), method).unwrap();
-        let error = lenient.number(&refused.sequence).unwrap_err();
-        assert_eq!(error.kind(), "low_confidence");
-        assert!(
-            error.to_string().contains(&format!("{:.2}", refused.score)),
-            "{error}"
-        );
+    let lenient = annotator(Method::AnarciiLegacy);
+    let error = lenient.number(&refused.sequence).unwrap_err();
+    assert_eq!(error.kind(), "low_confidence");
+    assert!(
+        error.to_string().contains(&format!("{:.2}", refused.score)),
+        "{error}"
+    );
+}
+
+/// `anarcii` has no rule of its own on the score: `min_confidence` alone decides whether a
+/// sequence the model is unsure about is numbered.
+#[test]
+fn min_confidence_decides_for_a_sequence_the_model_is_unsure_about() {
+    let records = read_golden(&golden_path());
+    let refused = records
+        .iter()
+        .find(|record| record.error.is_some())
+        .unwrap();
+
+    // Below the default minimum the sequence is refused, with its confidence in the error
+    let error = annotator(Method::Anarcii)
+        .number(&refused.sequence)
+        .unwrap_err();
+    assert_eq!(error.kind(), "low_confidence");
+    assert!(
+        error.to_string().starts_with("alignment confidence"),
+        "{error}"
+    );
+
+    // With a lower minimum it is numbered, with the confidence that was too low
+    let lenient =
+        Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::Anarcii).unwrap();
+    let result = lenient.number(&refused.sequence).unwrap();
+    assert_eq!(result.chain, Chain::IGH);
+    assert!(
+        (0.0..0.5).contains(&result.confidence),
+        "{}",
+        result.confidence
+    );
+    assert_eq!(
+        result.positions.len(),
+        result.query_end + 1 - result.query_start
+    );
+}
+
+/// The model's output for a sequence that is no antibody is still a result: a numbering, or
+/// an error. Never a panic.
+#[test]
+fn sequences_that_are_no_antibody_still_get_a_result() {
+    let lenient =
+        Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::Anarcii).unwrap();
+    let heavy = read_golden(&golden_path())
+        .into_iter()
+        .find(|record| record.name == "H0")
+        .expect("a golden record named H0")
+        .sequence;
+    for sequence in [
+        "A".repeat(31),
+        "A".repeat(40),
+        "A".repeat(60),
+        "G".repeat(120),
+        "X".repeat(80),
+        heavy[..40].to_string(),
+        heavy[..60].to_string(),
+        format!("{}{}{}", &heavy[..30], "X".repeat(5), &heavy[35..]),
+    ] {
+        if let Ok(result) = lenient.number(&sequence) {
+            assert_eq!(
+                result.positions.len(),
+                result.query_end + 1 - result.query_start,
+                "{sequence}"
+            );
+        }
     }
 }
 

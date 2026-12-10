@@ -47,16 +47,30 @@ pub(crate) struct ModelNumbering {
     pub states: Vec<AlignedPosition>,
 }
 
-/// Number `sequence` with the model.
+/// Number `sequence` with the model as the ANARCII package does.
 ///
 /// An error when the model couldn't number it: its score is below the cut-off, or it predicted
 /// something that isn't a numbering.
 pub(crate) fn number(sequence: &str) -> Result<ModelNumbering, Failure> {
+    refuse_long(sequence)?;
+    decode::run(sequence)
+}
+
+/// Align `sequence` with the model, leaving its score to the annotator's minimum confidence.
+///
+/// An error when the model's output is no numbering.
+pub(crate) fn align(sequence: &str) -> Result<ModelNumbering, Failure> {
+    refuse_long(sequence)?;
+    decode::align(sequence)
+}
+
+/// The model reads a bounded context, so a longer sequence is refused before it runs.
+fn refuse_long(sequence: &str) -> Result<(), Failure> {
     if sequence.len() > MAX_SEQUENCE_LENGTH {
         return Err(Failure {
             score: 0.0,
             reason: format!("Sequence is longer than {MAX_SEQUENCE_LENGTH} residues."),
         });
     }
-    decode::run(sequence)
+    Ok(())
 }

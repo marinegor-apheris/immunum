@@ -91,8 +91,9 @@ pub enum SequenceError {
     #[error("alignment confidence {confidence:.4} is below min_confidence {threshold:.4}")]
     LowConfidence { confidence: f32, threshold: f32 },
 
-    /// The ANARCII model didn't number the sequence: its score is below its own cut-off, or
-    /// what it predicted is no numbering. `reason` says which, as the reference reports it.
+    /// The ANARCII model didn't number the sequence. With `anarcii_legacy`, its score may be
+    /// below the model's own cut-off; otherwise what it predicted is no numbering. `reason`
+    /// says which, as the reference reports it.
     #[error("the anarcii model did not number the sequence: {reason} (score {score:.2})")]
     ModelDeclined { score: f32, reason: String },
 

@@ -24,8 +24,24 @@ use crate::anarcii::tokenizer;
 use crate::anarcii::weights;
 use crate::anarcii::{Failure, ModelNumbering, MAX_SEQUENCE_LENGTH};
 
-/// Numbers `sequence` with the model, or says why it couldn't.
+/// Numbers `sequence` with the model as the ANARCII package does, or says why it couldn't.
 pub(crate) fn run(sequence: &str) -> Result<ModelNumbering, Failure> {
+    number_with(sequence, postprocess::number)
+}
+
+/// Aligns `sequence` with the model, or says why its output is no numbering. Unlike `run`,
+/// this applies no rule of the package on the score: a low score is still a numbering, and the
+/// annotator compares the confidence it gives with its own minimum.
+pub(crate) fn align(sequence: &str) -> Result<ModelNumbering, Failure> {
+    number_with(sequence, postprocess::align)
+}
+
+/// The post-processing step `run` and `align` choose between.
+type Postprocessing = fn(&[u16], &[u16], &[f32]) -> Result<postprocess::Numbering, Failure>;
+
+/// What `run` and `align` share: the model's tokens for `sequence`, turned into a numbering by
+/// `postprocessing`.
+fn number_with(sequence: &str, postprocessing: Postprocessing) -> Result<ModelNumbering, Failure> {
     // The model reads a bounded context, so anything longer is refused before it runs.
     if sequence.len() > MAX_SEQUENCE_LENGTH {
         return Err(Failure {
@@ -42,7 +58,7 @@ pub(crate) fn run(sequence: &str) -> Result<ModelNumbering, Failure> {
     // The input ids, `[<SOS>, residues..., <EOS>]`.
     let src = tokenizer::encode(sequence);
     let (predicted, top_logits) = predict(model, &device, &src);
-    let numbering = postprocess::number(&src, &predicted, &top_logits)?;
+    let numbering = postprocessing(&src, &predicted, &top_logits)?;
     // One state per numbered residue: the position, or an insertion between positions.
     let states = numbering
         .numbering
