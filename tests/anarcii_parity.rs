@@ -48,7 +48,6 @@ struct Golden {
     chain: String,
     score: f32,
     query_start: usize,
-    query_end: usize,
     /// Why the reference couldn't number the sequence
     error: Option<String>,
     /// Every IMGT position with its residue, `'-'` where the reference left a gap
@@ -90,7 +89,6 @@ fn read_golden(path: &Path) -> Vec<Golden> {
                 chain: value["chain"].as_str().expect("a chain").to_string(),
                 score: value["score"].as_f64().expect("a score") as f32,
                 query_start: bounds("query_start"),
-                query_end: bounds("query_end"),
                 error: value["error"].as_str().map(str::to_string),
                 numbering,
             }
@@ -110,6 +108,12 @@ impl Golden {
             .collect()
     }
 
+    /// The index of the last residue the reference placed. Its `query_end` can be the end of
+    /// the sequence when the sequence runs on past IMGT 128, with the tail unnumbered.
+    fn numbered_end(&self) -> usize {
+        self.query_start + self.numbered().len() - 1
+    }
+
     /// The residue the reference placed at the position `label`, `None` for a gap
     fn residue_at(&self, label: &str) -> Option<char> {
         self.numbering
@@ -119,11 +123,42 @@ impl Golden {
     }
 }
 
+/// Whether two numberings place their residues at the same positions.
+///
+/// The reference normalises a residue it does not know to `X`; the result reports the
+/// sequence's own letter. The position either way is the same, so an `X` in the reference
+/// accepts any residue.
+fn same_numbering(got: &[(String, char)], expected: &[(String, char)]) -> bool {
+    got.len() == expected.len()
+        && got
+            .iter()
+            .zip(expected)
+            .all(|((got_position, got_residue), (position, residue))| {
+                got_position == position && (*residue == 'X' || got_residue == residue)
+            })
+}
+
+/// The first place two numberings differ, for a test failure.
+fn first_difference(got: &[(String, char)], expected: &[(String, char)]) -> usize {
+    got.iter()
+        .zip(expected)
+        .position(|((got_position, got_residue), (position, residue))| {
+            got_position != position || (*residue != 'X' && got_residue != residue)
+        })
+        .unwrap_or(got.len().min(expected.len()))
+}
+
 /// Both methods that number with the model.
-const MODEL_METHODS: [Method; 2] = [Method::Anarcii, Method::AnarciiLegacy];
+const MODEL_METHODS: [Method; 2] = [Method::AnarciiAntibody, Method::BurnAntibody];
+
+const TCR_CHAINS: [Chain; 4] = [Chain::TRA, Chain::TRB, Chain::TRG, Chain::TRD];
 
 fn annotator(method: Method) -> Annotator {
     Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, None, method).unwrap()
+}
+
+fn annotator_for(method: Method, chains: &[Chain], min_confidence: Option<f32>) -> Annotator {
+    Annotator::with_method(chains, Scheme::IMGT, min_confidence, method).unwrap()
 }
 
 /// Why `annotator` numbers `golden` differently from the reference, or `None` when it doesn't
@@ -142,18 +177,17 @@ fn difference(annotator: &Annotator, golden: &Golden) -> Option<String> {
                     result.chain, golden.chain
                 ))
             } else if (result.query_start, result.query_end)
-                != (golden.query_start, golden.query_end)
+                != (golden.query_start, golden.numbered_end())
             {
                 Some(format!(
                     "residues {}..={}, but the reference numbered {}..={}",
-                    result.query_start, result.query_end, golden.query_start, golden.query_end
+                    result.query_start,
+                    result.query_end,
+                    golden.query_start,
+                    golden.numbered_end()
                 ))
-            } else if numbered != reference {
-                let first = numbered
-                    .iter()
-                    .zip(&reference)
-                    .position(|(got, expected)| got != expected)
-                    .unwrap_or(numbered.len().min(reference.len()));
+            } else if !same_numbering(&numbered, &reference) {
+                let first = first_difference(&numbered, &reference);
                 Some(format!(
                     "the numbering differs from numbered residue {first}: {:?} there and after, \
                      the reference {:?}",
@@ -220,6 +254,97 @@ fn the_golden_set_matches_the_reference() {
             "{} of {} sequences differ from the reference:\n{}",
             differences.len(),
             records.len(),
+            differences.join("\n")
+        );
+    }
+}
+
+/// One checkpoint's golden, the chains it numbers, and the methods that load it.
+struct ModelGolden {
+    name: &'static str,
+    file: &'static str,
+    chains: &'static [Chain],
+    /// The `anarcii_*` method: the reference's own rules, including its cut-off.
+    anarcii: Method,
+    /// The `burn_*` method: a plain aligner, compared on the sequences the reference numbered.
+    burn: Method,
+}
+
+const MODELS: &[ModelGolden] = &[
+    ModelGolden {
+        name: "antibody accuracy",
+        file: "fixtures/anarcii_golden.jsonl",
+        chains: &ANTIBODY_CHAINS,
+        anarcii: Method::AnarciiAntibody,
+        burn: Method::BurnAntibody,
+    },
+    ModelGolden {
+        name: "antibody speed",
+        file: "fixtures/anarcii_antibody_speed_golden.jsonl",
+        chains: &ANTIBODY_CHAINS,
+        anarcii: Method::AnarciiAntibodySpeed,
+        burn: Method::BurnAntibodySpeed,
+    },
+    ModelGolden {
+        name: "TCR accuracy",
+        file: "fixtures/anarcii_tcr_golden.jsonl",
+        chains: &TCR_CHAINS,
+        anarcii: Method::AnarciiTcr,
+        burn: Method::BurnTcr,
+    },
+    ModelGolden {
+        name: "TCR speed",
+        file: "fixtures/anarcii_tcr_speed_golden.jsonl",
+        chains: &TCR_CHAINS,
+        anarcii: Method::AnarciiTcrSpeed,
+        burn: Method::BurnTcrSpeed,
+    },
+    ModelGolden {
+        name: "VNAR",
+        file: "fixtures/anarcii_vnar_golden.jsonl",
+        chains: &[Chain::IGH],
+        anarcii: Method::AnarciiVnar,
+        burn: Method::BurnVnar,
+    },
+];
+
+/// Every checkpoint reproduces its own reference. The `anarcii_*` methods also reproduce the
+/// reference's refusals; the `burn_*` methods leave the score to `min_confidence`, so on a
+/// sequence the reference refused they may still return a numbering and are not compared.
+#[test]
+fn every_checkpoint_matches_its_reference() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for model in MODELS {
+        let records = read_golden(&root.join(model.file));
+
+        let annotator = annotator_for(model.anarcii, model.chains, None);
+        let differences = differences(&annotator, &records);
+        assert!(
+            differences.is_empty(),
+            "{}: {} of {} sequences differ from the reference:\n{}",
+            model.name,
+            differences.len(),
+            records.len(),
+            differences.join("\n")
+        );
+
+        let burn = annotator_for(model.burn, model.chains, Some(0.0));
+        let differences: Vec<String> = records
+            .iter()
+            .filter(|record| record.error.is_none())
+            .filter_map(|record| {
+                difference(&burn, record).map(|what| format!("{}: {what}", record.name))
+            })
+            .collect();
+        assert!(
+            differences.is_empty(),
+            "{} as a plain aligner: {} of {} numbered sequences differ:\n{}",
+            model.name,
+            differences.len(),
+            records
+                .iter()
+                .filter(|record| record.error.is_none())
+                .count(),
             differences.join("\n")
         );
     }
@@ -304,10 +429,10 @@ fn a_chain_the_annotator_was_not_asked_for_is_reported() {
     }
 }
 
-/// `anarcii_legacy` keeps the model's own cut-off, which refuses a sequence whatever
+/// `anarcii_antibody` keeps the model's own cut-off, which refuses a sequence whatever
 /// `min_confidence` is. The error carries the score the model gave.
 #[test]
-fn the_legacy_cut_off_applies_whatever_the_minimum() {
+fn the_anarcii_cut_off_applies_whatever_the_minimum() {
     let records = read_golden(&golden_path());
     let refused = records
         .iter()
@@ -315,7 +440,7 @@ fn the_legacy_cut_off_applies_whatever_the_minimum() {
         .unwrap();
     assert!(refused.score < 15.0, "{}", refused.name);
 
-    let lenient = annotator(Method::AnarciiLegacy);
+    let lenient = annotator(Method::AnarciiAntibody);
     let error = lenient.number(&refused.sequence).unwrap_err();
     assert_eq!(error.kind(), "low_confidence");
     assert!(
@@ -324,8 +449,8 @@ fn the_legacy_cut_off_applies_whatever_the_minimum() {
     );
 }
 
-/// `anarcii` has no rule of its own on the score: `min_confidence` alone decides whether a
-/// sequence the model is unsure about is numbered.
+/// `burn_antibody` has no rule of its own on the score: `min_confidence` alone decides
+/// whether a sequence the model is unsure about is numbered.
 #[test]
 fn min_confidence_decides_for_a_sequence_the_model_is_unsure_about() {
     let records = read_golden(&golden_path());
@@ -335,7 +460,7 @@ fn min_confidence_decides_for_a_sequence_the_model_is_unsure_about() {
         .unwrap();
 
     // Below the default minimum the sequence is refused, with its confidence in the error
-    let error = annotator(Method::Anarcii)
+    let error = annotator(Method::BurnAntibody)
         .number(&refused.sequence)
         .unwrap_err();
     assert_eq!(error.kind(), "low_confidence");
@@ -345,8 +470,13 @@ fn min_confidence_decides_for_a_sequence_the_model_is_unsure_about() {
     );
 
     // With a lower minimum it is numbered, with the confidence that was too low
-    let lenient =
-        Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::Anarcii).unwrap();
+    let lenient = Annotator::with_method(
+        &ANTIBODY_CHAINS,
+        Scheme::IMGT,
+        Some(0.0),
+        Method::BurnAntibody,
+    )
+    .unwrap();
     let result = lenient.number(&refused.sequence).unwrap();
     assert_eq!(result.chain, Chain::IGH);
     assert!(
@@ -364,8 +494,13 @@ fn min_confidence_decides_for_a_sequence_the_model_is_unsure_about() {
 /// an error. Never a panic.
 #[test]
 fn sequences_that_are_no_antibody_still_get_a_result() {
-    let lenient =
-        Annotator::with_method(&ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::Anarcii).unwrap();
+    let lenient = Annotator::with_method(
+        &ANTIBODY_CHAINS,
+        Scheme::IMGT,
+        Some(0.0),
+        Method::BurnAntibody,
+    )
+    .unwrap();
     let heavy = read_golden(&golden_path())
         .into_iter()
         .find(|record| record.name == "H0")
@@ -428,7 +563,7 @@ fn full_scale() {
     let path = std::env::var("ANARCII_FULL_PARITY")
         .expect("set ANARCII_FULL_PARITY to a file written by `scripts/anarcii_golden.py --full`");
     let records = read_golden(Path::new(&path));
-    let annotator = annotator(Method::Anarcii);
+    let annotator = annotator(Method::BurnAntibody);
 
     let differences = differences(&annotator, &records);
     let identical = records.len() - differences.len();

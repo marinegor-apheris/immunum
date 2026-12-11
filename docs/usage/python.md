@@ -13,7 +13,7 @@ from immunum import Annotator
 antibodies = Annotator(chains=["H", "K", "L"], scheme="imgt")
 same = Annotator(chains=["ig"], scheme="IMGT")              # a group, any case
 tcrs = Annotator(chains=["tcr"], scheme="imgt", min_confidence=0.6)
-with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii")
+with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii_antibody")
 ```
 
 - `chains`: the chains each sequence is scored against; the best match wins. Codes (`"H"`), names
@@ -25,8 +25,10 @@ with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii")
 - `min_confidence`: sequences whose best score falls below it, `0.5` by default, get a
   `low_confidence` result instead of a numbering. `0.0` turns the check off; see
   [Confidence](../concepts.md#confidence).
-- `method`: `"alignment"`, the default, or `"anarcii"` or `"anarcii_legacy"` to number antibody chains with the ANARCII
-  model instead; see [The ANARCII method](anarcii.md).
+- `method`: `"alignment"`, the default; the `"anarcii_*"` methods, which number with an ANARCII model and ANARCII's
+  own rules after it; or the `"burn_*"` methods, the same models as plain aligners. Each family has antibody, TCR and
+  VNAR variants (`"anarcii_tcr"`, `"burn_vnar"`, …); `"anarcii"` and `"anarcii_legacy"` alias `"anarcii_antibody"` and
+  `"burn"` aliases `"burn_antibody"`. See [The ANARCII method](anarcii.md).
 
 ## Numbering
 

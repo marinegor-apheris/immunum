@@ -194,8 +194,19 @@ tasks:
         cmd: uv run benches/anarcii_comparison.py {{.CLI_ARGS}}
 
     benchmark-anarcii-accuracy:
-        desc: "Both methods against the reference numberings of fixtures/validation (benches/anarcii_accuracy.py)"
-        cmd: uv run benches/anarcii_accuracy.py {{.CLI_ARGS}}
+        desc: "Alignment and the model methods against the reference numberings of fixtures/validation, for every family (benches/anarcii_accuracy.py)"
+        cmd: |
+          uv run benches/anarcii_accuracy.py --family antibody {{.CLI_ARGS}} &&
+          uv run benches/anarcii_accuracy.py --family tcr {{.CLI_ARGS}} &&
+          uv run benches/anarcii_accuracy.py --family vnar {{.CLI_ARGS}}
+
+    benchmark-models-speed:
+        desc: "Speed of every model method, native Python and through Polars (benches/model_speed.py)"
+        cmd: uv run benches/model_speed.py {{.CLI_ARGS}}
+
+    benchmark-models-package:
+        desc: "Every model method against the ANARCII Python package on the same sequences, on one core (benches/model_package_comparison.py)"
+        cmd: uv run benches/model_package_comparison.py {{.CLI_ARGS}}
 
     benchmark-comparison:
         desc: "Speed + correctness benchmark: immunum vs antpack vs anarci (1k IGH sequences)"

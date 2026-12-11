@@ -46,8 +46,8 @@ fn annotators() -> [(&'static str, Annotator); 2] {
                 .expect("an annotator that numbers by alignment"),
         ),
         (
-            "anarcii",
-            Annotator::with_method(&chains, Scheme::IMGT, Some(0.0), Method::Anarcii)
+            "anarcii_antibody",
+            Annotator::with_method(&chains, Scheme::IMGT, Some(0.0), Method::AnarciiAntibody)
                 .expect("an annotator that numbers with the model"),
         ),
     ]

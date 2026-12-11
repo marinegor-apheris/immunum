@@ -6,7 +6,7 @@ use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
 use crate::error::{Error, Result, SequenceError};
 use crate::numbering::{apply_numbering, segment as segment_positions, SEGMENT_NAMES};
 use crate::scoring::ScoringMatrix;
-use crate::types::{Chain, Method, Position, Scheme, TCR_CHAINS};
+use crate::types::{Chain, Method, Position, Scheme};
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -26,7 +26,7 @@ pub struct NumberingResult {
     pub cons_start: usize,
     /// Last aligned consensus position
     pub cons_end: usize,
-    /// Confidence score: the normalized alignment score, or with [`Method::Anarcii`] the
+    /// Confidence score: the normalized alignment score, or with a model method the
     /// model's score divided by 30. Between 0 and 1.
     pub confidence: f32,
     /// 0-based index of the first antibody residue in the query (0 when no prefix)
@@ -161,8 +161,9 @@ impl Annotator {
 
     /// An annotator from chains, a scheme and a numbering method.
     ///
-    /// [`Method::Anarcii`] needs the `anarcii` feature and numbers antibody chains only: a TCR
-    /// chain with it is an error, like a scheme without rules for that chain.
+    /// A model method needs the `anarcii` feature and numbers only its checkpoint's chains
+    /// ([`Method::supports_chain`]): a chain outside them is an error, like a scheme without
+    /// rules for that chain.
     pub fn with_method(
         chains: &[Chain],
         scheme: Scheme,
@@ -178,7 +179,7 @@ impl Annotator {
 
         for &chain in chains {
             scheme.validate_chain(chain)?;
-            if method.uses_model() && TCR_CHAINS.contains(&chain) {
+            if method.uses_model() && !method.supports_chain(chain) {
                 return Err(Error::UnsupportedMethodChain { method, chain });
             }
         }
@@ -362,9 +363,7 @@ impl Annotator {
                     sequence.len(),
                 ))
             }
-            Method::Anarcii | Method::AnarciiLegacy => {
-                self.model_domain(sequence, part, self.method)
-            }
+            method => self.model_domain(sequence, part, method),
         }
     }
 
@@ -386,11 +385,16 @@ impl Annotator {
                 maximum,
             });
         }
-        // `anarcii_legacy` keeps the model's own rule on the score, which refuses a sequence
-        // whatever the annotator's minimum is. `anarcii` leaves the score to the minimum.
-        let numbering = match method {
-            Method::AnarciiLegacy => number(residues),
-            _ => align(residues),
+        // The `anarcii_*` methods keep the model's own rule on the score, which refuses a
+        // sequence whatever the annotator's minimum is. The `burn_*` methods leave the score
+        // to the minimum.
+        let kind = method
+            .model_kind()
+            .expect("every model method has a checkpoint");
+        let numbering = if method.uses_anarcii_rules() {
+            number(residues, kind)
+        } else {
+            align(residues, kind)
         }
         .map_err(|failure| SequenceError::ModelDeclined {
             score: failure.score,
@@ -640,7 +644,7 @@ impl NumberingResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ALL_CHAINS;
+    use crate::types::{ALL_CHAINS, IG_CHAINS, TCR_CHAINS};
 
     #[test]
     fn test_create_annotator() {
@@ -668,23 +672,79 @@ mod tests {
     }
 
     #[test]
-    fn the_anarcii_method_rejects_tcr_chains() {
+    fn each_model_method_rejects_chains_its_checkpoint_cannot_number() {
+        let antibody = [
+            Method::AnarciiAntibody,
+            Method::AnarciiAntibodySpeed,
+            Method::BurnAntibody,
+            Method::BurnAntibodySpeed,
+        ];
+        let tcr = [
+            Method::AnarciiTcr,
+            Method::AnarciiTcrSpeed,
+            Method::BurnTcr,
+            Method::BurnTcrSpeed,
+        ];
         for &chain in TCR_CHAINS {
-            for method in [Method::Anarcii, Method::AnarciiLegacy] {
+            for method in antibody {
                 assert!(matches!(
                     Annotator::with_method(&[chain], Scheme::IMGT, None, method),
                     Err(Error::UnsupportedMethodChain { .. })
                 ));
             }
         }
+        for &chain in IG_CHAINS {
+            for method in tcr {
+                assert!(matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Err(Error::UnsupportedMethodChain { .. })
+                ));
+            }
+        }
+        for chain in [Chain::IGK, Chain::IGL] {
+            for method in [Method::AnarciiVnar, Method::BurnVnar] {
+                assert!(matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Err(Error::UnsupportedMethodChain { .. })
+                ));
+            }
+        }
+        for (chain, method) in [
+            (Chain::IGH, Method::AnarciiAntibody),
+            (Chain::IGH, Method::AnarciiAntibodySpeed),
+            (Chain::TRA, Method::AnarciiTcr),
+            (Chain::TRB, Method::AnarciiTcrSpeed),
+            (Chain::IGH, Method::AnarciiVnar),
+            (Chain::IGK, Method::BurnAntibody),
+            (Chain::IGL, Method::BurnAntibodySpeed),
+            (Chain::TRG, Method::BurnTcr),
+            (Chain::TRD, Method::BurnTcrSpeed),
+            (Chain::IGH, Method::BurnVnar),
+        ] {
+            // Without the `anarcii` feature the same call is `MethodUnavailable` instead.
+            assert!(
+                matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Ok(_) | Err(Error::MethodUnavailable { .. })
+                ),
+                "{method:?} should number {chain:?}"
+            );
+        }
     }
 
     #[cfg(not(feature = "anarcii"))]
     #[test]
-    fn the_anarcii_method_needs_its_feature() {
-        for method in [Method::Anarcii, Method::AnarciiLegacy] {
+    fn model_methods_need_their_feature() {
+        for (chain, method) in [
+            (Chain::IGH, Method::AnarciiAntibody),
+            (Chain::TRA, Method::AnarciiTcr),
+            (Chain::IGH, Method::AnarciiVnar),
+            (Chain::IGH, Method::BurnAntibody),
+            (Chain::TRA, Method::BurnTcr),
+            (Chain::IGH, Method::BurnVnar),
+        ] {
             assert!(matches!(
-                Annotator::with_method(&[Chain::IGH], Scheme::IMGT, None, method),
+                Annotator::with_method(&[chain], Scheme::IMGT, None, method),
                 Err(Error::MethodUnavailable { .. })
             ));
         }

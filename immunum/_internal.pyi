@@ -27,7 +27,10 @@ class _Annotator:
                 TCR chains.
             min_confidence: Minimum confidence score (0.0–1.0) below which
                 sequences are treated as unrecognized.
-            method: Numbering backend, ``"alignment"``, ``"anarcii"`` or ``"anarcii_legacy"``.
+            method: Numbering backend: ``"alignment"``, the ``"anarcii_*"`` methods (ANARCII's
+            rules after the model) or the ``"burn_*"`` methods (the model as a plain aligner),
+            each with antibody, TCR and VNAR variants. ``"anarcii"``/``"anarcii_legacy"``
+            alias ``"anarcii_antibody"`` and ``"burn"`` aliases ``"burn_antibody"``.
         """
         ...
     def number(self, sequence: str): ...

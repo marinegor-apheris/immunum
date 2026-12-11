@@ -42,7 +42,7 @@ pub enum Error {
     MethodUnavailable { method: Method },
 
     /// A method that cannot number one of the configured chains
-    #[error("{method} method only supported for antibody chains (IGH, IGK, IGL), not {chain:?}")]
+    #[error("{method} method only supported for {chains} chains, not {chain:?}", chains = method.chain_description())]
     UnsupportedMethodChain { method: Method, chain: Chain },
 
     /// A minimum confidence outside `[0, 1]`

@@ -544,15 +544,41 @@ class TestErrorCases:
 
 # What the ANARCII release numbered for a few sequences, as scripts/anarcii_golden.py
 # wrote it
-ANARCII_GOLDEN = [
-    json.loads(line)
-    for line in (Path(__file__).parent.parent / "fixtures" / "anarcii_golden.jsonl")
-    .read_text()
-    .splitlines()
+def _golden(name):
+    return [
+        json.loads(line)
+        for line in (Path(__file__).parent.parent / "fixtures" / name)
+        .read_text()
+        .splitlines()
+        if line.strip()
+    ]
+
+
+ANARCII_GOLDEN = _golden("anarcii_golden.jsonl")
+
+# The other checkpoints: (golden file, chains, anarcii_* method, burn_* method)
+MODEL_GOLDENS = [
+    ("anarcii_antibody_speed_golden.jsonl", AB_CHAINS, "anarcii_antibody_speed", "burn_antibody_speed"),
+    ("anarcii_tcr_golden.jsonl", ["TRA", "TRB", "TRG", "TRD"], "anarcii_tcr", "burn_tcr"),
+    ("anarcii_tcr_speed_golden.jsonl", ["TRA", "TRB", "TRG", "TRD"], "anarcii_tcr_speed", "burn_tcr_speed"),
+    ("anarcii_vnar_golden.jsonl", ["IGH"], "anarcii_vnar", "burn_vnar"),
 ]
 
 
-@pytest.fixture(scope="class", params=["anarcii", "anarcii_legacy"])
+def _numbering_matches(result, case):
+    expected = {
+        label: residue for label, residue in case["numbering"] if residue != "-"
+    }
+    # The reference normalises a residue it does not know to X; the result reports the
+    # sequence's own letter, at the same position.
+    return len(result.numbering) == len(expected) and all(
+        label in result.numbering
+        and (residue == "X" or result.numbering[label] == residue)
+        for label, residue in expected.items()
+    )
+
+
+@pytest.fixture(scope="class", params=["anarcii_antibody", "burn_antibody"])
 def anarcii(request):
     """An annotator on a method that numbers with the model, or a skip in a build without it."""
     try:
@@ -567,7 +593,7 @@ class TestAnarciiMethod:
     """The `anarcii` method through the Python interface, against the reference."""
 
     def test_the_method_name_is_case_insensitive(self):
-        for method in ["Anarcii", "ANARCII", "Anarcii_Legacy"]:
+        for method in ["Anarcii", "ANARCII", "Anarcii_Legacy", "Burn", "BURN_ANTIBODY_SPEED"]:
             assert immunum.Annotator(AB_CHAINS, "imgt", method=method) is not None
 
     def test_a_sequence_is_numbered_like_the_reference(self, anarcii):
@@ -575,7 +601,7 @@ class TestAnarciiMethod:
             result = anarcii.number(case["sequence"])
             if case["error"] is not None:
                 # A sequence the reference refuses is refused: by the default minimum
-                # confidence, or by the legacy method's own rule
+                # confidence, or by the anarcii method's own cut-off
                 assert result.chain is None and result.numbering is None
                 assert result.error_kind == "low_confidence"
                 continue
@@ -628,15 +654,21 @@ class TestAnarciiMethod:
             numbered["sequence"]
         )
 
-    def test_the_legacy_method_numbers_like_anarcii(self):
-        legacy = immunum.Annotator(AB_CHAINS, "imgt", method="anarcii_legacy")
-        current = immunum.Annotator(AB_CHAINS, "imgt", method="anarcii")
+    def test_the_aliases_and_the_plain_aligner_agree_on_numbered_sequences(self):
+        # "anarcii" and "anarcii_legacy" are aliases of "anarcii_antibody"; "burn_antibody"
+        # is the same model without ANARCII's cut-off, so on sequences the reference
+        # numbered all three agree.
         numbered = [case for case in ANARCII_GOLDEN if case["error"] is None]
         assert numbered
+        annotators = [
+            immunum.Annotator(AB_CHAINS, "imgt", method=name)
+            for name in ["anarcii", "anarcii_legacy", "anarcii_antibody", "burn_antibody", "burn"]
+        ]
         for case in numbered:
-            assert legacy.number(case["sequence"]) == current.number(case["sequence"])
+            results = [ann.number(case["sequence"]) for ann in annotators]
+            assert all(result == results[0] for result in results), case["name"]
 
-    def test_the_legacy_cut_off_applies_whatever_the_minimum(self):
+    def test_the_anarcii_cut_off_applies_whatever_the_minimum(self):
         refused = next(case for case in ANARCII_GOLDEN if case["error"] is not None)
         legacy = immunum.Annotator(
             AB_CHAINS, "imgt", min_confidence=0.0, method="anarcii_legacy"
@@ -649,11 +681,11 @@ class TestAnarciiMethod:
 
     def test_the_minimum_confidence_decides_for_an_unsure_model(self):
         refused = next(case for case in ANARCII_GOLDEN if case["error"] is not None)
-        strict = immunum.Annotator(AB_CHAINS, "imgt", method="anarcii")
+        strict = immunum.Annotator(AB_CHAINS, "imgt", method="burn_antibody")
         assert strict.number(refused["sequence"]).error_kind == "low_confidence"
 
         lenient = immunum.Annotator(
-            AB_CHAINS, "imgt", min_confidence=0.0, method="anarcii"
+            AB_CHAINS, "imgt", min_confidence=0.0, method="burn_antibody"
         )
         result = lenient.number(refused["sequence"])
 
@@ -686,3 +718,53 @@ class TestAnarciiMethod:
         assert cpu < 1.5 * wall, f"CPU time {cpu:.2f} s for {wall:.2f} s of wall time"
         if before is not None:
             assert os_threads() == before
+
+
+def _annotator_or_skip(chains, method, min_confidence=None):
+    try:
+        return immunum.Annotator(
+            chains, "IMGT", min_confidence=min_confidence, method=method
+        )
+    except immunum.Error as error:
+        if error.kind == "method_unavailable":
+            pytest.skip("this build was made without the `anarcii` feature")
+        raise
+
+
+class TestOtherModelMethods:
+    """The speed, TCR and VNAR checkpoints through the Python interface."""
+
+    @pytest.mark.parametrize(
+        "golden_file,chains,anarcii_method,burn_method", MODEL_GOLDENS
+    )
+    def test_the_anarcii_method_matches_its_reference(
+        self, golden_file, chains, anarcii_method, burn_method
+    ):
+        annotator = _annotator_or_skip(chains, anarcii_method)
+        for case in _golden(golden_file):
+            result = annotator.number(case["sequence"])
+            if case["error"] is not None:
+                assert result.chain is None, case["name"]
+                assert result.error_kind == "low_confidence", case["name"]
+                continue
+            assert result.error is None, case["name"]
+            assert result.chain == case["chain"], case["name"]
+            assert _numbering_matches(result, case), case["name"]
+            assert abs(result.confidence - min(case["score"] / 30.0, 1.0)) < 0.001, (
+                case["name"]
+            )
+
+    @pytest.mark.parametrize(
+        "golden_file,chains,anarcii_method,burn_method", MODEL_GOLDENS
+    )
+    def test_the_burn_method_matches_on_the_numbered_sequences(
+        self, golden_file, chains, anarcii_method, burn_method
+    ):
+        annotator = _annotator_or_skip(chains, burn_method, min_confidence=0.0)
+        for case in _golden(golden_file):
+            if case["error"] is not None:
+                continue
+            result = annotator.number(case["sequence"])
+            assert result.error is None, case["name"]
+            assert result.chain == case["chain"], case["name"]
+            assert _numbering_matches(result, case), case["name"]

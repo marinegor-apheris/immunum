@@ -89,8 +89,8 @@ class SegmentationResult:
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
     letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
-    ``"anarcii_legacy"``, also when the model's own score is below its cut-off; with
-    either method that uses the model, when what it predicted is no numbering), or, from ``segment_domains`` only, ``"domain_too_short"``
+    the ``"anarcii_*"`` methods, also when the model's own score is below its cut-off; with
+    any method that uses the model, when what it predicted is no numbering), or, from ``segment_domains`` only, ``"domain_too_short"``
     (the best result is confident but too short to be a domain). With the methods that use
     the model, ``"sequence_too_long"`` (longer than the 200 residues it reads) and
     ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
@@ -169,8 +169,8 @@ class NumberingResult:
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
     letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
-    ``"anarcii_legacy"``, also when the model's own score is below its cut-off; with
-    either method that uses the model, when what it predicted is no numbering), or, from ``number_domains`` only, ``"domain_too_short"``
+    the ``"anarcii_*"`` methods, also when the model's own score is below its cut-off; with
+    any method that uses the model, when what it predicted is no numbering), or, from ``number_domains`` only, ``"domain_too_short"``
     (the best result is confident but too short to be a domain). With the methods that use
     the model, ``"sequence_too_long"`` (longer than the 200 residues it reads) and
     ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
@@ -215,15 +215,22 @@ class Annotator:
             disable filtering.
 
         method: How sequences are numbered: ``"alignment"`` (the default,
-            Needleman-Wunsch alignment against an immune consensus), ``"anarcii"`` (the
-            ANARCII sequence-to-sequence model, used only to align the sequence, after
-            which immunum applies its numbering rules and ``min_confidence``), or
-            ``"anarcii_legacy"`` (the same model with ANARCII's own rules after it, which
-            refuse a sequence whose score is below the model's cut-off whatever
-            ``min_confidence`` is). The two that use the model need a build with the
-            ``anarcii`` feature and number antibody chains only. They read at most 200
-            residues: a longer sequence gets ``error_kind`` ``"sequence_too_long"``.
-            Their confidence is the model's score divided by 30, at most 1.
+            Needleman-Wunsch alignment against an immune consensus), the ``"anarcii_*"``
+            methods (an ANARCII sequence-to-sequence model with ANARCII's own rules after
+            it, which refuse a sequence whose score is below the model's cut-off whatever
+            ``min_confidence`` is), or the ``"burn_*"`` methods (the same models used only
+            to align the sequence, after which ``min_confidence`` alone judges the score).
+            Each family has an antibody, TCR and VNAR model, each in accuracy and speed
+            variants where ANARCII ships one: ``"anarcii_antibody"``,
+            ``"anarcii_antibody_speed"``, ``"anarcii_tcr"``, ``"anarcii_tcr_speed"``,
+            ``"anarcii_vnar"`` and the ``"burn_*"`` counterparts. ``"anarcii"``,
+            ``"anarcii_legacy"`` and ``"burn"`` are aliases of ``"anarcii_antibody"``,
+            ``"anarcii_antibody"`` and ``"burn_antibody"``. The model methods need a build
+            with the ``anarcii`` feature and number only their checkpoint's chains:
+            antibody (IGH, IGK, IGL), TCR (TRA, TRB, TRG, TRD) or heavy (IGH) for VNAR.
+            They read at most 200 residues: a longer sequence gets ``error_kind``
+            ``"sequence_too_long"``. Their confidence is the model's score divided by 30,
+            at most 1.
 
     Raises:
         immunum.Error: A ``ValueError`` raised when the arguments are wrong. Its

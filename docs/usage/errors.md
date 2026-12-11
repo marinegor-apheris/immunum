@@ -17,11 +17,11 @@ Match on the code, not the message: messages are for people and can be reworded.
 | `invalid_scheme`         | raised             | an unknown scheme name                                       |
 | `invalid_method`         | raised             | an unknown numbering method name                             |
 | `unsupported_chain`      | raised             | a scheme other than IMGT asked to number a TCR chain         |
-| `unsupported_method_chain` | raised           | a method that uses the model asked to number a TCR chain   |
+| `unsupported_method_chain` | raised           | a method that uses the model asked to number a chain outside its checkpoint's set |
 | `method_unavailable`     | raised             | a method that uses the model in a build without the `anarcii` feature |
 | `invalid_min_confidence` | raised             | `min_confidence` outside `[0, 1]`                            |
 | `invalid_sequence`       | returned           | a sequence shorter than 30 or longer than 10,000 residues, or holding a non-letter |
-| `low_confidence`         | returned           | the confidence falls below `min_confidence` (see [Confidence](../concepts.md#confidence)); with `anarcii_legacy`, also when the model's score is below its own cut-off; with either method that uses the model, when what it predicted is no numbering |
+| `low_confidence`         | returned           | the confidence falls below `min_confidence` (see [Confidence](../concepts.md#confidence)); with the `anarcii_*` methods, also when the model's score is below its own cut-off; with any method that uses the model, when what it predicted is no numbering |
 | `sequence_too_long`      | returned           | with the methods that use the model only: a sequence longer than the 200 residues it reads |
 | `chain_mismatch`         | returned           | with the methods that use the model only: the model called a chain that is not among the annotator's chains |
 | `domain_too_short`       | returned           | from `*_domains` only: the best alignment is confident but shorter than a domain (30 residues), and no other domain is found |

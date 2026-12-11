@@ -6,9 +6,11 @@
 //! Chain type is detected automatically by aligning against all requested chains and
 //! selecting the best match.
 //!
-//! With the `anarcii` feature, an annotator can also number antibody chains with a port of
-//! the ANARCII sequence-to-sequence model: see [`Method`] and [`Annotator::with_method`].
-//! Both methods produce IMGT positions, which every numbering scheme is then derived from.
+//! With the `anarcii` feature, an annotator can also number sequences with ports of ANARCII's
+//! sequence-to-sequence models — antibody, TCR and VNAR, in accuracy and speed variants where
+//! ANARCII ships one — either with ANARCII's own rules after the model or as a plain aligner:
+//! see [`Method`] and [`Annotator::with_method`]. The model methods produce IMGT positions,
+//! which every numbering scheme is then derived from.
 //!
 //! # Supported chains and schemes
 //!
@@ -49,7 +51,8 @@
 //! - [`Position`] — a position such as `111` or `111A`
 //! - [`Chain`] — chain type (`IGH`, `IGK`, `IGL`, `TRA`, `TRB`, `TRG`, `TRD`)
 //! - [`Scheme`] — numbering scheme (`IMGT`, `Kabat`, `Chothia`, `Martin` or `Aho`)
-//! - [`Method`] — numbering backend (`Alignment` or `Anarcii`)
+//! - [`Method`] — numbering backend (`Alignment`, the `Anarcii*` methods with ANARCII's
+//!   rules after the model, or the `Burn*` methods using the model as a plain aligner)
 //! - [`Error`] — a setup mistake, such as an unknown chain name; [`SequenceError`] — a sequence
 //!   that couldn't be numbered
 //!

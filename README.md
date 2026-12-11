@@ -40,8 +40,8 @@ Positions follow one of five schemes, all derived from the internal IMGT numberi
 How the schemes and their CDR definitions differ is explained in
 [Concepts](https://immunum.enpicom.com/concepts/).
 
-Antibody chains can also be numbered with a port of the [ANARCII](https://github.com/oxpig/ANARCII)
-model instead of alignment, by choosing `method="anarcii"`. See
+Chains can also be numbered with ports of the [ANARCII](https://github.com/oxpig/ANARCII) models
+instead of alignment, by choosing `method="anarcii_antibody"`. See
 [The ANARCII method](https://immunum.enpicom.com/usage/anarcii/).
 <!-- --8<-- [end:overview] -->
 

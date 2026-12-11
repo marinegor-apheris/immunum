@@ -84,7 +84,7 @@ def reads():
 def immunum_times(sequences):
     """Seconds per call for each chain, and for the reads, with each method."""
     alignment = immunum.Annotator(["ig"], "imgt", min_confidence=0.0)
-    model = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="anarcii")
+    model = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="anarcii_antibody")
 
     times = {}
     # The first call also loads the model into memory

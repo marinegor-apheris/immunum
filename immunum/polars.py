@@ -173,8 +173,9 @@ def number(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
-        method (str | None, optional): numbering backend, ``"alignment"``, ``"anarcii"`` or
-            ``"anarcii_legacy"``, as for `Annotator`. Defaults to ``"alignment"``.
+        method (str | None, optional): numbering backend: ``"alignment"``, the
+            ``"anarcii_*"`` methods or the ``"burn_*"`` methods, as for `Annotator`.
+            Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
             `chains`, `scheme`, `min_confidence` and `method`.
 
@@ -264,8 +265,9 @@ def number_domains(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
-        method (str | None, optional): numbering backend, ``"alignment"``, ``"anarcii"`` or
-            ``"anarcii_legacy"``, as for `Annotator`. Defaults to ``"alignment"``.
+        method (str | None, optional): numbering backend: ``"alignment"``, the
+            ``"anarcii_*"`` methods or the ``"burn_*"`` methods, as for `Annotator`.
+            Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
             `chains`, `scheme`, `min_confidence` and `method`.
 
@@ -354,8 +356,9 @@ def segment(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
-        method (str | None, optional): numbering backend, ``"alignment"``, ``"anarcii"`` or
-            ``"anarcii_legacy"``, as for `Annotator`. Defaults to ``"alignment"``.
+        method (str | None, optional): numbering backend: ``"alignment"``, the
+            ``"anarcii_*"`` methods or the ``"burn_*"`` methods, as for `Annotator`.
+            Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
             `chains`, `scheme`, `min_confidence` and `method`.
 
@@ -439,8 +442,9 @@ def segment_domains(
             `annotator` is given.
         min_confidence (float | None, optional): minimum alignment confidence, as for
             `Annotator`. Defaults to None (corresponds to 0.5).
-        method (str | None, optional): numbering backend, ``"alignment"``, ``"anarcii"`` or
-            ``"anarcii_legacy"``, as for `Annotator`. Defaults to ``"alignment"``.
+        method (str | None, optional): numbering backend: ``"alignment"``, the
+            ``"anarcii_*"`` methods or the ``"burn_*"`` methods, as for `Annotator`.
+            Defaults to ``"alignment"``.
         annotator (Annotator | None, optional): a prebuilt `Annotator` to use instead of
             `chains`, `scheme`, `min_confidence` and `method`.
 

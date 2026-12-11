@@ -169,7 +169,7 @@ the reached positions count, a fragment can score as high as a full domain: the 
 residues of the heavy chain above score 0.74, the whole domain 0.78. Changing CDR3 residues
 barely moves the score; changing a conserved framework residue does.
 
-With the `anarcii` method, `confidence` means something else: it is the model's own score
+With the model methods, `confidence` means something else: it is the model's own score
 divided by 30, which says how sure the model was of its numbering. See
 [The ANARCII method](usage/anarcii.md).
 
@@ -386,8 +386,9 @@ that IMGT alignment, so where a numbering is ambiguous it can choose differently
 [benchmarks](benchmarks/index.md) measure per-region agreement with the validation data, which
 for antibodies is where ANARCI and antpack agree.
 
-To number with a model instead, build an annotator with `method="anarcii"`: it uses a port of the
-ANARCII model and reproduces the ANARCII package's numbering. See
+To number with a model instead, build an annotator with `method="anarcii_antibody"` (or a `burn_*`
+method to use the model as a plain aligner): it uses a port of an ANARCII model. The `anarcii_*`
+methods reproduce the ANARCII package's numbering, cut-off included. See
 [The ANARCII method](usage/anarcii.md).
 
 ### Is the Annotator thread-safe? Can I pickle it?

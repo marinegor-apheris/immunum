@@ -8,11 +8,8 @@
 use std::collections::HashSet;
 
 use crate::anarcii::tokenizer::{self, residue_letter, OutputToken};
+use crate::anarcii::ModelKind;
 use crate::types::Chain;
-
-/// The lowest mean top logit over the counted steps for which the numbering is accepted.
-/// Named `CUTOFF_SCORE` in the reference.
-pub(crate) const CUTOFF_SCORE: f32 = 15.0;
 
 /// The fewest steps that must count towards the score before their mean logit is one: the
 /// chain call and the numbered positions together.
@@ -77,8 +74,9 @@ pub(crate) fn number(
     src: &[u16],
     predicted: &[u16],
     top_logits: &[f32],
+    kind: ModelKind,
 ) -> Result<Numbering, Failure> {
-    build(src, predicted, top_logits, true)
+    build(src, predicted, top_logits, kind, true)
 }
 
 /// The same numbering without the reference's rules on the score. A low score is no failure
@@ -89,8 +87,9 @@ pub(crate) fn align(
     src: &[u16],
     predicted: &[u16],
     top_logits: &[f32],
+    kind: ModelKind,
 ) -> Result<Numbering, Failure> {
-    build(src, predicted, top_logits, false)
+    build(src, predicted, top_logits, kind, false)
 }
 
 // `refuse_low_scores` is the difference between `number` and `align`: whether the reference's
@@ -99,6 +98,7 @@ fn build(
     src: &[u16],
     predicted: &[u16],
     top_logits: &[f32],
+    kind: ModelKind,
     refuse_low_scores: bool,
 ) -> Result<Numbering, Failure> {
     // The model writes one token per decode step: the chain call plus one label per source
@@ -142,7 +142,7 @@ fn build(
             numbered += 1;
         }
         if matches!(
-            OutputToken::from_id(predicted[index - 1]),
+            OutputToken::from_id(predicted[index - 1], kind),
             Some(OutputToken::Position(_))
         ) {
             positions += 1;
@@ -157,7 +157,7 @@ fn build(
     } else {
         score_sum / numbered as f32
     };
-    if refuse_low_scores && score < CUTOFF_SCORE {
+    if refuse_low_scores && score < kind.cutoff_score() {
         return Err(Failure {
             score,
             reason: if numbered >= MIN_NUMBERED {
@@ -179,7 +179,7 @@ fn build(
 
     // The chain call is the first step. The reference records it verbatim, but a chain
     // type is needed here, so a call that is not a chain letter fails.
-    let chain = match OutputToken::from_id(predicted[0]).and_then(OutputToken::chain) {
+    let chain = match OutputToken::from_id(predicted[0], kind).and_then(OutputToken::chain) {
         Some(chain) => chain,
         None => {
             return Err(Failure {
@@ -205,7 +205,7 @@ fn build(
     let mut failure: Option<String> = None;
 
     for seq_position in 2..eos_position {
-        let token = OutputToken::from_id(predicted[seq_position - 1]);
+        let token = OutputToken::from_id(predicted[seq_position - 1], kind);
         let source_token = src[seq_position - 1];
 
         if source_token == tokenizer::EOS {
@@ -240,7 +240,7 @@ fn build(
                 // The position before the run, which bookends it. A run that started right
                 // after the chain call has the chain call here, so it fails.
                 let start_token = predicted[seq_position - x_count - 2];
-                match OutputToken::from_id(start_token) {
+                match OutputToken::from_id(start_token, kind) {
                     Some(OutputToken::Position(start_num)) => {
                         match build_inward_list(x_count, start_num, end_num) {
                             Ok(construction) => {
@@ -261,7 +261,7 @@ fn build(
                         failure = Some(format!(
                             "Could not apply numbering: invalid literal for int() with \
                              base 10: '{}'",
-                            OutputToken::from_id(start_token)
+                            OutputToken::from_id(start_token, kind)
                                 .map_or("an invalid id".to_string(), |token| format!("{token}")),
                         ));
                         break;
@@ -314,12 +314,16 @@ fn build(
 
     // ### 5C   Forward fill: when the model stopped numbering before the end of the
     // sequence but close to it, continue numbering from its last position. That last
-    // position is 128 for a heavy chain and 127 otherwise (`A` and `G` in the reference's
-    // check are TCR chains the antibody vocabulary never writes).
-    let fill_to = if chain == Chain::IGH { 128 } else { 127 };
+    // position is 128 for a heavy chain and the reference's TCR `A` and `G` chains, and 127
+    // otherwise.
+    let fill_to = if matches!(chain, Chain::IGH | Chain::TRA | Chain::TRG) {
+        128
+    } else {
+        127
+    };
     // The label before the end of the numbering is the position to continue from; a
     // non-position there leaves the numbering alone.
-    let last_predicted = match OutputToken::from_id(predicted[eos_position - 2]) {
+    let last_predicted = match OutputToken::from_id(predicted[eos_position - 2], kind) {
         Some(OutputToken::Position(position)) => Some(position),
         _ => None,
     };
@@ -501,13 +505,35 @@ mod tests {
         }
     }
 
-    /// The predicted token ids: `chain` then `labels`, padded with `<EOS>` to one token
-    /// per decode step of `src`.
+    const ANTIBODY: ModelKind = ModelKind::AntibodyAccuracy;
+
+    /// The predicted token ids for an antibody model: `chain` then `labels`, padded with
+    /// `<EOS>` to one token per decode step of `src`.
     fn predicted(chain: OutputToken, labels: &[OutputToken], src: &[u16]) -> Vec<u16> {
+        predicted_for(chain, labels, src, ANTIBODY)
+    }
+
+    /// The predicted token ids for `kind`.
+    fn predicted_for(
+        chain: OutputToken,
+        labels: &[OutputToken],
+        src: &[u16],
+        kind: ModelKind,
+    ) -> Vec<u16> {
         let mut tokens = vec![chain];
         tokens.extend_from_slice(labels);
         tokens.resize(src.len(), OutputToken::End);
-        tokens.iter().map(|&token| token.id()).collect()
+        tokens.iter().map(|&token| token.id(kind)).collect()
+    }
+
+    /// `number` with the antibody accuracy model, which most tests exercise.
+    fn number(src: &[u16], predicted: &[u16], top_logits: &[f32]) -> Result<Numbering, Failure> {
+        super::number(src, predicted, top_logits, ANTIBODY)
+    }
+
+    /// `align` with the antibody accuracy model.
+    fn align(src: &[u16], predicted: &[u16], top_logits: &[f32]) -> Result<Numbering, Failure> {
+        super::align(src, predicted, top_logits, ANTIBODY)
     }
 
     /// Top logits, all `logit`, one per decode step.
@@ -1150,5 +1176,86 @@ mod tests {
         for position in [32, 60, 111] {
             assert!(build_inward_list(2, position, position + 1).is_ok());
         }
+    }
+
+    #[test]
+    fn a_tcr_alpha_or_gamma_chain_forward_fills_to_128() {
+        for (chain, expected) in [(ChainLetter::A, Chain::TRA), (ChainLetter::G, Chain::TRG)] {
+            let sequence = "A".repeat(130);
+            let src = encode(&sequence);
+            let labels: Vec<OutputToken> = (1..=124).map(OutputToken::Position).collect();
+            let kind = ModelKind::TcrAccuracy;
+            let predicted = predicted_for(OutputToken::Chain(chain), &labels, &src, kind);
+
+            let numbering = super::number(&src, &predicted, &logits(src.len(), 30.0), kind)
+                .expect("a complete TCR numbering");
+
+            assert_eq!(numbering.chain, expected);
+            assert_eq!(numbering.numbering[126], entry(127, None, 'A'));
+            assert_eq!(numbering.numbering[127], entry(128, None, 'A'));
+        }
+    }
+
+    #[test]
+    fn a_tcr_delta_chain_forward_fills_only_to_127() {
+        let sequence = "A".repeat(130);
+        let src = encode(&sequence);
+        let labels: Vec<OutputToken> = (1..=124).map(OutputToken::Position).collect();
+        let kind = ModelKind::TcrAccuracy;
+        let predicted = predicted_for(OutputToken::Chain(ChainLetter::D), &labels, &src, kind);
+
+        let numbering = super::number(&src, &predicted, &logits(src.len(), 30.0), kind)
+            .expect("a complete TCR numbering");
+
+        assert_eq!(numbering.chain, Chain::TRD);
+        assert_eq!(numbering.numbering[126], entry(127, None, 'A'));
+        assert_eq!(numbering.numbering[127], entry(128, None, '-'));
+    }
+
+    #[test]
+    fn a_tcr_call_reads_the_tcr_chain_letters() {
+        let sequence = "A".repeat(60);
+        let src = encode(&sequence);
+        let labels: Vec<OutputToken> = (1..=60).map(OutputToken::Position).collect();
+        let kind = ModelKind::TcrAccuracy;
+        let predicted = predicted_for(OutputToken::Chain(ChainLetter::B), &labels, &src, kind);
+
+        let numbering = super::number(&src, &predicted, &logits(src.len(), 30.0), kind)
+            .expect("a complete TCR numbering");
+
+        assert_eq!(numbering.chain, Chain::TRB);
+    }
+
+    #[test]
+    fn the_tcr_cut_off_is_25() {
+        let sequence = "A".repeat(60);
+        let src = encode(&sequence);
+        let labels: Vec<OutputToken> = (1..=60).map(OutputToken::Position).collect();
+        let kind = ModelKind::TcrAccuracy;
+        let predicted = predicted_for(OutputToken::Chain(ChainLetter::A), &labels, &src, kind);
+
+        // 20 is above the antibody cut-off but below the TCR one.
+        let failure = super::number(&src, &predicted, &logits(src.len(), 20.0), kind)
+            .expect_err("below the TCR cut-off");
+        assert_eq!(failure.reason, "Score less than cut off.");
+        let numbering = super::align(&src, &predicted, &logits(src.len(), 20.0), kind)
+            .expect("no cut-off when aligning");
+        assert_eq!(numbering.score, 20.0);
+
+        assert!(super::number(&src, &predicted, &logits(src.len(), 25.0), kind).is_ok());
+    }
+
+    #[test]
+    fn the_vnar_cut_off_is_24() {
+        let sequence = "A".repeat(60);
+        let src = encode(&sequence);
+        let labels: Vec<OutputToken> = (1..=60).map(OutputToken::Position).collect();
+        let kind = ModelKind::Vnar;
+        let predicted = predicted_for(OutputToken::Chain(ChainLetter::H), &labels, &src, kind);
+
+        assert!(super::number(&src, &predicted, &logits(src.len(), 24.0), kind).is_ok());
+        let failure = super::number(&src, &predicted, &logits(src.len(), 23.9), kind)
+            .expect_err("below the VNAR cut-off");
+        assert_eq!(failure.reason, "Score less than cut off.");
     }
 }

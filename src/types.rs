@@ -176,8 +176,10 @@ fn unknown_scheme(name: &str) -> Error {
     ))
 }
 
-/// How sequences are numbered: by alignment (the default) or by the ANARCII model. Parses
-/// case-insensitively from its name (`alignment`, `anarcii`, `anarcii_legacy`).
+/// How sequences are numbered: by alignment (the default) or by an ANARCII model, with
+/// ANARCII's own rules (`anarcii_*`) or as a plain aligner (`burn_*`). Parses
+/// case-insensitively from its name; `anarcii` and `anarcii_legacy` alias
+/// `anarcii_antibody`, and `burn` aliases `burn_antibody`.
 #[cfg_attr(feature = "python", pyclass(get_all))]
 #[derive(
     Debug,
@@ -203,32 +205,147 @@ pub enum Method {
     )]
     #[default]
     Alignment,
-    /// The ANARCII sequence-to-sequence model (the `anarcii` feature)
-    #[strum(to_string = "Anarcii", serialize = "anarcii", ascii_case_insensitive)]
-    Anarcii,
-    /// The first integration of the ANARCII model, which reproduces the ANARCII package
-    /// exactly (the `anarcii` feature)
+
+    /// ANARCII's own rules after the antibody accuracy model (the `anarcii` feature).
+    /// `anarcii` and `anarcii_legacy` are aliases of this variant.
     #[strum(
-        to_string = "Anarcii legacy",
+        to_string = "anarcii_antibody",
+        serialize = "anarcii_antibody",
+        serialize = "anarcii",
         serialize = "anarcii_legacy",
         ascii_case_insensitive
     )]
-    AnarciiLegacy,
+    AnarciiAntibody,
+    /// ANARCII's own rules after the antibody speed model
+    #[strum(
+        to_string = "anarcii_antibody_speed",
+        serialize = "anarcii_antibody_speed",
+        ascii_case_insensitive
+    )]
+    AnarciiAntibodySpeed,
+    /// ANARCII's own rules after the TCR accuracy model
+    #[strum(
+        to_string = "anarcii_tcr",
+        serialize = "anarcii_tcr",
+        ascii_case_insensitive
+    )]
+    AnarciiTcr,
+    /// ANARCII's own rules after the TCR speed model
+    #[strum(
+        to_string = "anarcii_tcr_speed",
+        serialize = "anarcii_tcr_speed",
+        ascii_case_insensitive
+    )]
+    AnarciiTcrSpeed,
+    /// ANARCII's own rules after the VNAR (shark) model
+    #[strum(
+        to_string = "anarcii_vnar",
+        serialize = "anarcii_vnar",
+        ascii_case_insensitive
+    )]
+    AnarciiVnar,
+
+    /// The antibody accuracy model as a plain aligner. `burn` is an alias of this variant.
+    #[strum(
+        to_string = "burn_antibody",
+        serialize = "burn_antibody",
+        serialize = "burn",
+        ascii_case_insensitive
+    )]
+    BurnAntibody,
+    /// The antibody speed model as a plain aligner
+    #[strum(
+        to_string = "burn_antibody_speed",
+        serialize = "burn_antibody_speed",
+        ascii_case_insensitive
+    )]
+    BurnAntibodySpeed,
+    /// The TCR accuracy model as a plain aligner
+    #[strum(to_string = "burn_tcr", serialize = "burn_tcr", ascii_case_insensitive)]
+    BurnTcr,
+    /// The TCR speed model as a plain aligner
+    #[strum(
+        to_string = "burn_tcr_speed",
+        serialize = "burn_tcr_speed",
+        ascii_case_insensitive
+    )]
+    BurnTcrSpeed,
+    /// The VNAR (shark) model as a plain aligner
+    #[strum(
+        to_string = "burn_vnar",
+        serialize = "burn_vnar",
+        ascii_case_insensitive
+    )]
+    BurnVnar,
 }
 
 impl Method {
-    /// Whether this method numbers with the ANARCII model, which needs the `anarcii` feature
-    /// and numbers antibody chains only.
+    /// Whether this method numbers with an ANARCII model, which needs the `anarcii` feature.
     pub fn uses_model(self) -> bool {
-        matches!(self, Method::Anarcii | Method::AnarciiLegacy)
+        !matches!(self, Method::Alignment)
+    }
+
+    /// Whether this method applies ANARCII's own post-processing rules after the model. The
+    /// other model methods use the model only to align the sequence, and leave the score to
+    /// the annotator's `min_confidence`.
+    pub fn uses_anarcii_rules(self) -> bool {
+        matches!(
+            self,
+            Method::AnarciiAntibody
+                | Method::AnarciiAntibodySpeed
+                | Method::AnarciiTcr
+                | Method::AnarciiTcrSpeed
+                | Method::AnarciiVnar
+        )
+    }
+
+    /// Whether this method numbers `chain`. The model methods number the chain family of their
+    /// checkpoint: antibody, TCR, or heavy for the VNAR model. Alignment numbers every chain.
+    pub fn supports_chain(self, chain: Chain) -> bool {
+        match self {
+            Method::Alignment => true,
+            Method::AnarciiAntibody
+            | Method::AnarciiAntibodySpeed
+            | Method::BurnAntibody
+            | Method::BurnAntibodySpeed => IG_CHAINS.contains(&chain),
+            Method::AnarciiTcr
+            | Method::AnarciiTcrSpeed
+            | Method::BurnTcr
+            | Method::BurnTcrSpeed => TCR_CHAINS.contains(&chain),
+            Method::AnarciiVnar | Method::BurnVnar => chain == Chain::IGH,
+        }
+    }
+
+    /// The chains this method numbers, for an error message.
+    pub fn chain_description(self) -> &'static str {
+        match self {
+            Method::Alignment => "every",
+            Method::AnarciiAntibody
+            | Method::AnarciiAntibodySpeed
+            | Method::BurnAntibody
+            | Method::BurnAntibodySpeed => "antibody (IGH, IGK, IGL)",
+            Method::AnarciiTcr
+            | Method::AnarciiTcrSpeed
+            | Method::BurnTcr
+            | Method::BurnTcrSpeed => "TCR (TRA, TRB, TRG, TRD)",
+            Method::AnarciiVnar | Method::BurnVnar => "heavy (IGH)",
+        }
     }
 
     /// The name users write for this method, in every interface.
     pub fn name(self) -> &'static str {
         match self {
             Method::Alignment => "alignment",
-            Method::Anarcii => "anarcii",
-            Method::AnarciiLegacy => "anarcii_legacy",
+            Method::AnarciiAntibody => "anarcii_antibody",
+            Method::AnarciiAntibodySpeed => "anarcii_antibody_speed",
+            Method::AnarciiTcr => "anarcii_tcr",
+            Method::AnarciiTcrSpeed => "anarcii_tcr_speed",
+            Method::AnarciiVnar => "anarcii_vnar",
+            Method::BurnAntibody => "burn_antibody",
+            Method::BurnAntibodySpeed => "burn_antibody_speed",
+            Method::BurnTcr => "burn_tcr",
+            Method::BurnTcrSpeed => "burn_tcr_speed",
+            Method::BurnVnar => "burn_vnar",
         }
     }
 }
@@ -627,22 +744,32 @@ mod tests {
         for (name, method) in [
             ("alignment", Method::Alignment),
             ("Alignment", Method::Alignment),
-            ("anarcii", Method::Anarcii),
-            ("ANARCII", Method::Anarcii),
+            ("anarcii", Method::AnarciiAntibody),
+            ("ANARCII", Method::AnarciiAntibody),
+            ("anarcii_legacy", Method::AnarciiAntibody),
+            ("anarcii_antibody", Method::AnarciiAntibody),
+            ("anarcii_tcr", Method::AnarciiTcr),
+            ("burn", Method::BurnAntibody),
+            ("burn_vnar", Method::BurnVnar),
         ] {
             assert_eq!(name.parse::<Method>().unwrap(), method);
         }
         assert_eq!(Method::default(), Method::Alignment);
 
         let message = "model".parse::<Method>().unwrap_err().to_string();
-        for method in Method::iter() {
+        let options = message
+            .strip_prefix("unknown method 'model' (options: ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .expect("the options list");
+        let entries: Vec<&str> = options.split(", ").collect();
+        for (method, entry) in Method::iter().zip(&entries) {
             for name in method.get_serializations() {
-                assert!(
-                    message.contains(&format!("{method}/")),
-                    "{method} not listed first"
-                );
-                assert!(message.contains(name), "{name} not listed");
+                assert!(entry.contains(name), "{name} not listed in {entry:?}");
             }
+            assert!(
+                entry.starts_with(&method.to_string()),
+                "{method} not listed first in {entry:?}"
+            );
         }
     }
 

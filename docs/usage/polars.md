@@ -20,7 +20,7 @@ Every expression takes either `chains`, `scheme` and optionally `min_confidence`
 [`Annotator`](python.md#creating-an-annotator) does, or a prebuilt `Annotator` as `annotator=`.
 Both give the same result and run as fast. Either way the annotator is built when the expression
 is, so an unknown name raises `immunum.Error` right there, before any query runs.
-`method="anarcii"` or `method="anarcii_legacy"` numbers with the ANARCII model; see [The ANARCII method](anarcii.md).
+`method="anarcii_antibody"` (or any other `anarcii_*`/`burn_*` method) numbers with an ANARCII model; see [The ANARCII method](anarcii.md).
 `numbering_method()` and `segmentation_method()` are deprecated; use `number(..., annotator=...)`
 and `segment(..., annotator=...)`.
 

@@ -401,17 +401,12 @@ class TestPolarsErrorCases:
         assert row["error"] is None
 
 
-def test_the_legacy_method_numbers_like_anarcii():
+def test_the_aliases_and_the_plain_aligner_agree_on_a_numbered_sequence():
     heavy = "QVTLKESGPTLVKPTQTLTLTCTFSGFSLRTSRVGVSWIRQPPGKALEWLAHIYWDDDKRYNPSLKSRLTISKDTSKNQVVLTMTNMDPVDTATYYCARRGFYGRKYEVNHFDYWGQGTTVTVSS"
     df = polars.DataFrame({"sequence": [heavy]})
-    legacy = df.select(
-        imp.number(
-            "sequence", chains=["ig"], scheme="imgt", method="anarcii_legacy"
-        ).alias("n")
-    )["n"].to_list()
-    current = df.select(
-        imp.number("sequence", chains=["ig"], scheme="imgt", method="anarcii").alias(
-            "n"
-        )
-    )["n"].to_list()
-    assert legacy == current
+    results = {}
+    for name in ["anarcii_legacy", "anarcii", "anarcii_antibody", "burn_antibody", "burn"]:
+        results[name] = df.select(
+            imp.number("sequence", chains=["ig"], scheme="imgt", method=name).alias("n")
+        )["n"].to_list()
+    assert all(result == results["anarcii_antibody"] for result in results.values())

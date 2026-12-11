@@ -18,17 +18,56 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 use super::model::{
     AttentionProjections, Decoder, DecoderLayer, Encoder, EncoderLayer, Model, MultiheadAttention,
-    PositionwiseFeedforward, FF, HIDDEN, LAYERS, MAX_LENGTH,
+    PositionwiseFeedforward, FF, HIDDEN, MAX_LENGTH,
 };
-use crate::anarcii::tokenizer::{INPUT_VOCAB_SIZE, OUTPUT_VOCAB_SIZE};
+use crate::anarcii::tokenizer::INPUT_VOCAB_SIZE;
+use crate::anarcii::ModelKind;
 
-/// The names and shapes of every tensor, in the order of the state dict.
-const MANIFEST: &[u8] = include_bytes!("../../resources/anarcii/antibody_4_2_128_512.json");
-/// The values of every tensor, little-endian float32 in the manifest's order.
-const DATA: &[u8] = include_bytes!("../../resources/anarcii/antibody_4_2_128_512.f32");
+/// The manifest and data of each checkpoint, and the parameter count the export script checked.
+struct Checkpoint {
+    manifest: &'static [u8],
+    data: &'static [u8],
+    parameters: usize,
+}
 
-/// The parameter count the export script checked the checkpoint against.
-const PARAMETER_COUNT: usize = 1_017_608;
+const ANTIBODY_ACCURACY: Checkpoint = Checkpoint {
+    manifest: include_bytes!("../../resources/anarcii/antibody_4_2_128_512.json"),
+    data: include_bytes!("../../resources/anarcii/antibody_4_2_128_512.f32"),
+    parameters: 1_017_608,
+};
+const ANTIBODY_SPEED: Checkpoint = Checkpoint {
+    manifest: include_bytes!("../../resources/anarcii/antibody_4_1_128_512.json"),
+    data: include_bytes!("../../resources/anarcii/antibody_4_1_128_512.f32"),
+    parameters: 554_760,
+};
+const TCR_ACCURACY: Checkpoint = Checkpoint {
+    manifest: include_bytes!("../../resources/anarcii/tcr_4_2_128_512.json"),
+    data: include_bytes!("../../resources/anarcii/tcr_4_2_128_512.f32"),
+    parameters: 1_017_865,
+};
+const TCR_SPEED: Checkpoint = Checkpoint {
+    manifest: include_bytes!("../../resources/anarcii/tcr_4_1_128_512.json"),
+    data: include_bytes!("../../resources/anarcii/tcr_4_1_128_512.f32"),
+    parameters: 555_017,
+};
+const VNAR: Checkpoint = Checkpoint {
+    manifest: include_bytes!("../../resources/anarcii/shark_4_2_128_512.json"),
+    data: include_bytes!("../../resources/anarcii/shark_4_2_128_512.f32"),
+    parameters: 1_017_608,
+};
+
+impl ModelKind {
+    /// The checkpoint this kind loads.
+    fn checkpoint(self) -> &'static Checkpoint {
+        match self {
+            Self::AntibodyAccuracy => &ANTIBODY_ACCURACY,
+            Self::AntibodySpeed => &ANTIBODY_SPEED,
+            Self::TcrAccuracy => &TCR_ACCURACY,
+            Self::TcrSpeed => &TCR_SPEED,
+            Self::Vnar => &VNAR,
+        }
+    }
+}
 
 /// The device the model runs on: Burn's `flex` CPU backend.
 pub(crate) fn device() -> Device {
@@ -42,20 +81,20 @@ struct Tensors {
 
 impl Tensors {
     /// Reads the manifest and slices the data blob in its order.
-    fn read() -> Self {
+    fn read(manifest: &[u8], data: &[u8], parameter_count: usize) -> Self {
         let manifest: serde_json::Value =
-            serde_json::from_slice(MANIFEST).expect("the weight manifest is not JSON");
+            serde_json::from_slice(manifest).expect("the weight manifest is not JSON");
         let entries = manifest["tensors"]
             .as_array()
             .expect("the manifest has no `tensors` list");
 
         assert_eq!(
-            DATA.len() % 4,
+            data.len() % 4,
             0,
             "the weight blob holds {} bytes, not a multiple of 4",
-            DATA.len()
+            data.len()
         );
-        let floats: Vec<f32> = DATA
+        let floats: Vec<f32> = data
             .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("a 4-byte chunk")))
             .collect();
@@ -92,8 +131,8 @@ impl Tensors {
             floats.len()
         );
         assert_eq!(
-            read, PARAMETER_COUNT,
-            "the weights hold {read} parameters, expected {PARAMETER_COUNT}"
+            read, parameter_count,
+            "the weights hold {read} parameters, expected {parameter_count}"
         );
 
         Self { by_name }
@@ -237,8 +276,11 @@ impl Tensors {
 }
 
 /// The model, filled from the embedded weights.
-pub(crate) fn load(device: &Device) -> Model {
-    let tensors = Tensors::read();
+pub(crate) fn load(kind: ModelKind, device: &Device) -> Model {
+    let checkpoint = kind.checkpoint();
+    let tensors = Tensors::read(checkpoint.manifest, checkpoint.data, checkpoint.parameters);
+    let layers = kind.layers();
+    let output_vocab_size = kind.output_vocab_size();
     Model {
         encoder: Encoder {
             tok_embedding: tensors.embedding(
@@ -247,21 +289,21 @@ pub(crate) fn load(device: &Device) -> Model {
                 device,
             ),
             pos_embedding: tensors.embedding("encoder.pos_embedding.weight", MAX_LENGTH, device),
-            layers: (0..LAYERS)
+            layers: (0..layers)
                 .map(|index| tensors.encoder_layer(index, device))
                 .collect(),
         },
         decoder: Decoder {
             tok_embedding: tensors.embedding(
                 "decoder.tok_embedding.weight",
-                OUTPUT_VOCAB_SIZE,
+                output_vocab_size,
                 device,
             ),
             pos_embedding: tensors.embedding("decoder.pos_embedding.weight", MAX_LENGTH, device),
-            layers: (0..LAYERS)
+            layers: (0..layers)
                 .map(|index| tensors.decoder_layer(index, device))
                 .collect(),
-            fc_out: tensors.linear("decoder.fc_out", [HIDDEN, OUTPUT_VOCAB_SIZE], device),
+            fc_out: tensors.linear("decoder.fc_out", [HIDDEN, output_vocab_size], device),
         },
     }
 }
@@ -270,9 +312,10 @@ pub(crate) fn load(device: &Device) -> Model {
 mod tests {
     use super::*;
 
-    /// The names and shapes of the manifest's tensors.
-    fn manifest() -> Vec<(String, Vec<usize>)> {
-        let value: serde_json::Value = serde_json::from_slice(MANIFEST).expect("the manifest");
+    /// The names and shapes of a manifest's tensors.
+    fn manifest(checkpoint: &Checkpoint) -> Vec<(String, Vec<usize>)> {
+        let value: serde_json::Value =
+            serde_json::from_slice(checkpoint.manifest).expect("the manifest");
         value["tensors"]
             .as_array()
             .expect("the manifest has a `tensors` list")
@@ -291,9 +334,10 @@ mod tests {
             .collect()
     }
 
-    /// The raw floats of one named tensor, as the checkpoint holds them.
+    /// The raw floats of one named tensor of the antibody accuracy checkpoint, as it holds them.
     fn raw(name: &str) -> Vec<f32> {
-        Tensors::read()
+        let checkpoint = &ANTIBODY_ACCURACY;
+        Tensors::read(checkpoint.manifest, checkpoint.data, checkpoint.parameters)
             .by_name
             .get(name)
             .unwrap_or_else(|| panic!("the manifest has no {name}"))
@@ -312,31 +356,68 @@ mod tests {
     }
 
     #[test]
-    fn the_parameter_count_is_the_manifests() {
-        let total: usize = manifest()
-            .iter()
-            .map(|(_, shape)| shape.iter().product::<usize>())
-            .sum();
-        assert_eq!(
-            total, PARAMETER_COUNT,
-            "the manifest's tensors hold {total} values"
-        );
-        assert_eq!(DATA.len(), total * 4, "the blob holds {total} values");
+    fn every_parameter_count_is_its_manifests() {
+        for kind in [
+            ModelKind::AntibodyAccuracy,
+            ModelKind::AntibodySpeed,
+            ModelKind::TcrAccuracy,
+            ModelKind::TcrSpeed,
+            ModelKind::Vnar,
+        ] {
+            let checkpoint = kind.checkpoint();
+            let total: usize = manifest(checkpoint)
+                .iter()
+                .map(|(_, shape)| shape.iter().product::<usize>())
+                .sum();
+            assert_eq!(
+                total, checkpoint.parameters,
+                "{kind:?}: the manifest's tensors hold {total} values"
+            );
+            assert_eq!(
+                checkpoint.data.len(),
+                total * 4,
+                "{kind:?}: the blob holds {total} values"
+            );
+        }
+    }
+
+    #[test]
+    fn every_checkpoint_loads_with_its_shape() {
+        let device = device();
+        for kind in [
+            ModelKind::AntibodyAccuracy,
+            ModelKind::AntibodySpeed,
+            ModelKind::TcrAccuracy,
+            ModelKind::TcrSpeed,
+            ModelKind::Vnar,
+        ] {
+            let model = load(kind, &device);
+            assert_eq!(model.encoder.layers.len(), kind.layers(), "{kind:?}");
+            assert_eq!(model.decoder.layers.len(), kind.layers(), "{kind:?}");
+            assert_eq!(
+                model.decoder.fc_out.weight.dims(),
+                [HIDDEN, kind.output_vocab_size()],
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
     fn the_first_embedding_value_is_the_first_float_of_the_file() {
         let device = device();
-        let model = load(&device);
+        let model = load(ModelKind::AntibodyAccuracy, &device);
         let first = matrix(&model.encoder.tok_embedding.weight);
         assert_eq!(first[0], raw("encoder.tok_embedding.weight")[0]);
-        assert_eq!(first[0], f32::from_le_bytes(DATA[0..4].try_into().unwrap()));
+        assert_eq!(
+            first[0],
+            f32::from_le_bytes(ANTIBODY_ACCURACY.data[0..4].try_into().expect("four bytes"))
+        );
     }
 
     #[test]
     fn an_output_bias_value_matches_the_checkpoint() {
         let device = device();
-        let model = load(&device);
+        let model = load(ModelKind::AntibodyAccuracy, &device);
         let bias = floats(
             model
                 .decoder
@@ -346,18 +427,18 @@ mod tests {
                 .expect("the output projection has a bias"),
         );
         let expected = raw("decoder.fc_out.bias");
-        assert_eq!(bias.len(), OUTPUT_VOCAB_SIZE);
+        assert_eq!(bias.len(), ModelKind::AntibodyAccuracy.output_vocab_size());
         assert_eq!(bias[42], expected[42], "one value of the output bias");
     }
 
     #[test]
     fn a_weight_is_transposed_from_the_checkpoint() {
         let device = device();
-        let model = load(&device);
+        let model = load(ModelKind::AntibodyAccuracy, &device);
         // decoder.fc_out.weight: the checkpoint holds [out, in] = [136, 128], Burn's Linear
         // wants [in, out] = [128, 136], so Burn's [i, j] is the checkpoint's [j, i].
         let burn = matrix(&model.decoder.fc_out.weight);
-        let (out, in_) = (OUTPUT_VOCAB_SIZE, HIDDEN);
+        let (out, in_) = (ModelKind::AntibodyAccuracy.output_vocab_size(), HIDDEN);
         assert_eq!(burn.len(), in_ * out);
         let expected = raw("decoder.fc_out.weight");
         assert_eq!(expected.len(), out * in_);
@@ -369,7 +450,7 @@ mod tests {
     #[test]
     fn a_packed_projection_splits_into_three() {
         let device = device();
-        let model = load(&device);
+        let model = load(ModelKind::AntibodyAccuracy, &device);
         // The checkpoint's in_proj_weight packs the query, key and value projections as
         // rows of [3 * HIDDEN, HIDDEN]; Burn's three linears are each [HIDDEN, HIDDEN].
         let packed = raw("decoder.layers.0.self_attention.multihead_attn.in_proj_weight");

@@ -1,9 +1,9 @@
 //! The transformer: a port of the reference `inference/model.py` to Burn.
 //!
-//! A post-norm sequence-to-sequence transformer with the checkpoint's shape: a hidden size
-//! of [`HIDDEN`], [`HEADS`] attention heads, a feed-forward of [`FF`], learned positional
-//! embeddings of [`MAX_LENGTH`] rows, 25 input tokens and 136 output tokens, and two encoder
-//! layers and two decoder layers.
+//! A post-norm sequence-to-sequence transformer with the checkpoints' shape: a hidden size of
+//! [`HIDDEN`], [`HEADS`] attention heads, a feed-forward of [`FF`], learned positional
+//! embeddings of [`MAX_LENGTH`] rows, 25 input tokens, and one or two encoder and decoder
+//! layers. The output width and the number of layers come from the checkpoint.
 //!
 //! # Port
 //!
@@ -44,8 +44,6 @@ pub(crate) const HIDDEN: usize = 128;
 pub(crate) const HEADS: usize = 4;
 /// The feed-forward width.
 pub(crate) const FF: usize = 512;
-/// The encoder layers and the decoder layers; the checkpoint has two of each.
-pub(crate) const LAYERS: usize = 2;
 
 /// The width of one attention head.
 const HEAD_DIM: usize = HIDDEN / HEADS;
@@ -329,12 +327,13 @@ impl Model {
 mod tests {
     use super::*;
     use crate::anarcii::tokenizer;
+    use crate::anarcii::ModelKind;
     use burn::tensor::TensorData;
 
     #[test]
     fn the_encoder_returns_finite_states_of_the_expected_shape() {
         let device = crate::anarcii::weights::device();
-        let model = crate::anarcii::weights::load(&device);
+        let model = crate::anarcii::weights::load(ModelKind::AntibodyAccuracy, &device);
         // A short sequence with its bookends: [<SOS>, A, C, D, <EOS>]
         let src = tokenizer::encode("ACD");
         let ids: Vec<i64> = src.iter().map(|&id| i64::from(id)).collect();

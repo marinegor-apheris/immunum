@@ -22,26 +22,31 @@ use crate::anarcii::model::Model;
 use crate::anarcii::postprocess;
 use crate::anarcii::tokenizer;
 use crate::anarcii::weights;
-use crate::anarcii::{Failure, ModelNumbering, MAX_SEQUENCE_LENGTH};
+use crate::anarcii::{Failure, ModelKind, ModelNumbering, MAX_SEQUENCE_LENGTH};
 
-/// Numbers `sequence` with the model as the ANARCII package does, or says why it couldn't.
-pub(crate) fn run(sequence: &str) -> Result<ModelNumbering, Failure> {
-    number_with(sequence, postprocess::number)
+/// Numbers `sequence` with `kind` as the ANARCII package does, or says why it couldn't.
+pub(crate) fn run(sequence: &str, kind: ModelKind) -> Result<ModelNumbering, Failure> {
+    number_with(sequence, kind, postprocess::number)
 }
 
-/// Aligns `sequence` with the model, or says why its output is no numbering. Unlike `run`,
-/// this applies no rule of the package on the score: a low score is still a numbering, and the
+/// Aligns `sequence` with `kind`, or says why its output is no numbering. Unlike `run`, this
+/// applies no rule of the package on the score: a low score is still a numbering, and the
 /// annotator compares the confidence it gives with its own minimum.
-pub(crate) fn align(sequence: &str) -> Result<ModelNumbering, Failure> {
-    number_with(sequence, postprocess::align)
+pub(crate) fn align(sequence: &str, kind: ModelKind) -> Result<ModelNumbering, Failure> {
+    number_with(sequence, kind, postprocess::align)
 }
 
 /// The post-processing step `run` and `align` choose between.
-type Postprocessing = fn(&[u16], &[u16], &[f32]) -> Result<postprocess::Numbering, Failure>;
+type Postprocessing =
+    fn(&[u16], &[u16], &[f32], ModelKind) -> Result<postprocess::Numbering, Failure>;
 
 /// What `run` and `align` share: the model's tokens for `sequence`, turned into a numbering by
 /// `postprocessing`.
-fn number_with(sequence: &str, postprocessing: Postprocessing) -> Result<ModelNumbering, Failure> {
+fn number_with(
+    sequence: &str,
+    kind: ModelKind,
+    postprocessing: Postprocessing,
+) -> Result<ModelNumbering, Failure> {
     // The model reads a bounded context, so anything longer is refused before it runs.
     if sequence.len() > MAX_SEQUENCE_LENGTH {
         return Err(Failure {
@@ -50,17 +55,15 @@ fn number_with(sequence: &str, postprocessing: Postprocessing) -> Result<ModelNu
         });
     }
 
-    // The model is loaded once per process and reused for every sequence.
-    static MODEL: OnceLock<Model> = OnceLock::new();
     let device = weights::device();
-    let model = MODEL.get_or_init(|| weights::load(&device));
+    let model = model(kind, &device);
 
     // The input ids, `[<SOS>, residues..., <EOS>]`.
     let src = tokenizer::encode(sequence);
     let (predicted, top_logits) = predict(model, &device, &src);
-    let numbering = postprocessing(&src, &predicted, &top_logits)?;
+    let numbering = postprocessing(&src, &predicted, &top_logits, kind)?;
     // One state per numbered residue: the position, or an insertion between positions.
-    let states = numbering
+    let states: Vec<AlignedPosition> = numbering
         .numbering
         .iter()
         .filter(|entry| entry.residue != '-')
@@ -69,13 +72,35 @@ fn number_with(sequence: &str, postprocessing: Postprocessing) -> Result<ModelNu
             None => AlignedPosition::Aligned(entry.position),
         })
         .collect();
+    // The reference can report a `query_end` past the last residue it placed when the
+    // sequence runs on past IMGT 128. The result's `query_end` is the last numbered residue,
+    // so the span and the states agree.
+    let query_end = numbering.query_start + states.len().saturating_sub(1);
     Ok(ModelNumbering {
         chain: numbering.chain,
         score: numbering.score,
         query_start: numbering.query_start,
-        query_end: numbering.query_end,
+        query_end,
         states,
     })
+}
+
+/// The model of `kind`, loaded once per process and reused for every sequence.
+fn model(kind: ModelKind, device: &Device) -> &'static Model {
+    static ANTIBODY_ACCURACY: OnceLock<Model> = OnceLock::new();
+    static ANTIBODY_SPEED: OnceLock<Model> = OnceLock::new();
+    static TCR_ACCURACY: OnceLock<Model> = OnceLock::new();
+    static TCR_SPEED: OnceLock<Model> = OnceLock::new();
+    static VNAR: OnceLock<Model> = OnceLock::new();
+    match kind {
+        ModelKind::AntibodyAccuracy => {
+            ANTIBODY_ACCURACY.get_or_init(|| weights::load(kind, device))
+        }
+        ModelKind::AntibodySpeed => ANTIBODY_SPEED.get_or_init(|| weights::load(kind, device)),
+        ModelKind::TcrAccuracy => TCR_ACCURACY.get_or_init(|| weights::load(kind, device)),
+        ModelKind::TcrSpeed => TCR_SPEED.get_or_init(|| weights::load(kind, device)),
+        ModelKind::Vnar => VNAR.get_or_init(|| weights::load(kind, device)),
+    }
 }
 
 /// What the model writes for the input ids `src`: the id of the token it chose at every
@@ -180,7 +205,7 @@ mod tests {
     /// reference: the chain, the score, the stretch of the sequence that is numbered, and
     /// every position of the numbering with its insertion letter and its residue or gap.
     fn assert_matches_reference(golden: &Golden) {
-        let result = run(&golden.sequence)
+        let result = run(&golden.sequence, ModelKind::AntibodyAccuracy)
             .unwrap_or_else(|failure| panic!("{}: {}", golden.name, failure.reason));
 
         let chain = golden
@@ -197,10 +222,15 @@ mod tests {
         assert_eq!(result.query_start, golden.query_start, "{}", golden.name);
         assert_eq!(result.query_end, golden.query_end, "{}", golden.name);
 
+        let kind = ModelKind::AntibodyAccuracy;
         let src = tokenizer::encode(&golden.sequence);
-        let (predicted, top_logits) =
-            predict(&weights::load(&weights::device()), &weights::device(), &src);
-        let numbering = postprocess::number(&src, &predicted, &top_logits).expect("a numbering");
+        let (predicted, top_logits) = predict(
+            &weights::load(kind, &weights::device()),
+            &weights::device(),
+            &src,
+        );
+        let numbering =
+            postprocess::number(&src, &predicted, &top_logits, kind).expect("a numbering");
         assert_eq!(
             numbering.numbering.len(),
             golden.numbering.len(),
@@ -262,7 +292,8 @@ mod tests {
         let numbered = read_golden("H0");
         let sequence = format!("{}{}", numbered.sequence, "G".repeat(MAX_SEQUENCE_LENGTH));
 
-        let failure = run(&sequence).expect_err("a sequence past the limit");
+        let failure =
+            run(&sequence, ModelKind::AntibodyAccuracy).expect_err("a sequence past the limit");
 
         assert_eq!(failure.score, 0.0);
         assert!(

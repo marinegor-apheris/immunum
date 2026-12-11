@@ -8,32 +8,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Two more numbering methods, `anarcii` and `anarcii_legacy`: ports of the ANARCII model
-  (Oxford Protein Informatics Group), which numbers antibody chains with trained weights instead
-  of alignment. They are off by default and need the `anarcii` Cargo feature and Rust 1.95 or
-  newer; the Python package and the `immunum` command it installs are built with them. Choose one
-  with `method`: `Annotator(..., method="anarcii")` in Python, `method="anarcii"` on a Polars
-  expression, `--method anarcii` on the command line and `Annotator::with_method` in Rust. The
-  documentation has a page for them, "The ANARCII method".
-  - `anarcii` uses the model only to align the sequence. immunum then applies its numbering
-    rules and its `min_confidence`, as it does after its own alignment.
-  - `anarcii_legacy` applies ANARCII's own rules after the model as well, so it refuses a
-    sequence exactly when the ANARCII package does.
-  - Both number heavy, kappa and lambda chains of at most 200 residues. On every antibody
-    sequence of the validation data their chain, IMGT positions with insertion letters and
-    numbered residues equal what the ANARCII package gives, and their score is within 0.01 of
-    the package's. Numbered against the reference numberings of the validation data under IMGT,
-    they get 99.998% of the residues right, where alignment gets 99.995%, and number 99.93% of
-    the sequences exactly, where alignment numbers 99.79%.
-  - Their `confidence` is the model's score divided by 30, and at most 1. With `anarcii`,
-    `min_confidence` applies to it as to any other confidence. With `anarcii_legacy`, a sequence
-    that scores below 15 is refused whatever `min_confidence` is.
+- More numbering methods: ports of ANARCII's models (Oxford Protein Informatics Group), which
+  number chains with trained weights instead of alignment. They are off by default and need the
+  `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and the `immunum` command it
+  installs are built with them. Choose one with `method`: `Annotator(..., method="anarcii_antibody")`
+  in Python, the same on a Polars expression, `--method anarcii_antibody` on the command line and
+  `Annotator::with_method` in Rust. The documentation has a page for them, "The ANARCII method".
+  - Two families over the same five checkpoints — antibody, TCR and VNAR, in accuracy and speed
+    variants where ANARCII ships one (there is no VNAR speed model):
+    `anarcii_antibody`, `anarcii_antibody_speed`, `anarcii_tcr`, `anarcii_tcr_speed`,
+    `anarcii_vnar`, and the plain-aligner counterparts `burn_antibody`, `burn_antibody_speed`,
+    `burn_tcr`, `burn_tcr_speed`, `burn_vnar`. `anarcii`, `anarcii_legacy` and `burn` are aliases
+    of `anarcii_antibody`, `anarcii_antibody` and `burn_antibody`.
+  - The `anarcii_*` methods apply ANARCII's own rules after the model, so they refuse a sequence
+    exactly when the ANARCII package does, cut-off included (15 for the antibody models, 25 for
+    TCR, 24 for VNAR). The `burn_*` methods use the model only to align the sequence; immunum then
+    applies its numbering rules and its `min_confidence`, as it does after its own alignment.
+  - Each numbers only its checkpoint's chains (antibody: IGH, IGK, IGL; TCR: TRA, TRB, TRG, TRD;
+    VNAR: IGH) of at most 200 residues. On every antibody sequence of the validation data the
+    antibody accuracy model's chain, IMGT positions with insertion letters and numbered residues
+    equal what the ANARCII package gives, and its score is within 0.01 of the package's; the
+    other checkpoints are checked the same way against their goldens. Numbered against the
+    reference numberings of the validation data under IMGT, the antibody accuracy model gets
+    99.998% of the residues right, where alignment gets 99.995%, and numbers 99.93% of the
+    sequences exactly, where alignment numbers 99.79%.
+  - Their `confidence` is the model's score divided by 30, and at most 1. With the `burn_*`
+    methods, `min_confidence` applies to it as to any other confidence. With the `anarcii_*`
+    methods, a sequence that scores below its model's cut-off is refused whatever
+    `min_confidence` is.
   - New error kinds. When an annotator is built: `invalid_method` (an unknown method name),
-    `unsupported_method_chain` (a method that uses the model, for a TCR chain) and
-    `method_unavailable` (a method that uses the model, in a build without the feature). For a
-    sequence: `sequence_too_long` (past the 200 residues) and `chain_mismatch` (the model called
-    a chain outside the annotator's chains). A sequence the model cannot number gets
-    `low_confidence`, with the model's reason and score in the message.
+    `unsupported_method_chain` (a method that uses the model, for a chain its checkpoint does
+    not number) and `method_unavailable` (a method that uses the model, in a build without the
+    feature). For a sequence: `sequence_too_long` (past the 200 residues) and `chain_mismatch`
+    (the model called a chain outside the annotator's chains). A sequence the model cannot number
+    gets `low_confidence`, with the model's reason and score in the message.
   - The weights are embedded in the binary and redistributed under ANARCII's BSD-3-Clause
     licence; the notice is in `resources/anarcii/LICENSE-ANARCII`.
   - Burn is pinned to 0.22.1 and the model runs on its `flex` CPU backend. Unoptimised builds
