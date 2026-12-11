@@ -89,10 +89,10 @@ class SegmentationResult:
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
     letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
-    the ``anarcii`` method, also when the model's own score is below its cut-off or its
-    output is no numbering), or, from ``segment_domains`` only, ``"domain_too_short"``
-    (the best result is confident but too short to be a domain). With the ``anarcii``
-    method, ``"sequence_too_long"`` (longer than the 200 residues the model reads) and
+    ``"anarcii_legacy"``, also when the model's own score is below its cut-off; with
+    either method that uses the model, when what it predicted is no numbering), or, from ``segment_domains`` only, ``"domain_too_short"``
+    (the best result is confident but too short to be a domain). With the methods that use
+    the model, ``"sequence_too_long"`` (longer than the 200 residues it reads) and
     ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
     possible."""
 
@@ -169,10 +169,10 @@ class NumberingResult:
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
     letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
-    the ``anarcii`` method, also when the model's own score is below its cut-off or its
-    output is no numbering), or, from ``number_domains`` only, ``"domain_too_short"``
-    (the best result is confident but too short to be a domain). With the ``anarcii``
-    method, ``"sequence_too_long"`` (longer than the 200 residues the model reads) and
+    ``"anarcii_legacy"``, also when the model's own score is below its cut-off; with
+    either method that uses the model, when what it predicted is no numbering), or, from ``number_domains`` only, ``"domain_too_short"``
+    (the best result is confident but too short to be a domain). With the methods that use
+    the model, ``"sequence_too_long"`` (longer than the 200 residues it reads) and
     ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
     possible."""
 
@@ -214,24 +214,25 @@ class Annotator:
             sequences while retaining all validated antibody sequences. Pass ``0.0`` to
             disable filtering.
 
-        method: How sequences are numbered, either ``"alignment"`` (the default,
-            Needleman-Wunsch alignment against an immune consensus) or ``"anarcii"``
-            (the ANARCII sequence-to-sequence model), or ``"anarcii_legacy"`` (the first
-            integration of that model). ``"anarcii"`` needs a build with
-            the ``anarcii`` feature and numbers antibody chains only. It reads at most
-            200 residues: a longer sequence gets ``error_kind``
-            ``"sequence_too_long"``. Its confidence is the model's score divided by 30,
-            at most 1, so the default ``min_confidence`` of 0.5 is the model's own
-            cut-off, and values below 0.5 have no effect.
+        method: How sequences are numbered: ``"alignment"`` (the default,
+            Needleman-Wunsch alignment against an immune consensus), ``"anarcii"`` (the
+            ANARCII sequence-to-sequence model, used only to align the sequence, after
+            which immunum applies its numbering rules and ``min_confidence``), or
+            ``"anarcii_legacy"`` (the same model with ANARCII's own rules after it, which
+            refuse a sequence whose score is below the model's cut-off whatever
+            ``min_confidence`` is). The two that use the model need a build with the
+            ``anarcii`` feature and number antibody chains only. They read at most 200
+            residues: a longer sequence gets ``error_kind`` ``"sequence_too_long"``.
+            Their confidence is the model's score divided by 30, at most 1.
 
     Raises:
         immunum.Error: A ``ValueError`` raised when the arguments are wrong. Its
             ``kind`` attribute names what went wrong: ``"invalid_chain"`` (an unknown
             chain, or no chains), ``"invalid_scheme"``, ``"invalid_method"``,
             ``"unsupported_chain"`` (a non-IMGT scheme for TCR chains),
-            ``"unsupported_method_chain"`` (the ``anarcii`` method for TCR chains),
-            ``"method_unavailable"`` (the ``anarcii`` method in a build without the
-            feature) or ``"invalid_min_confidence"``.
+            ``"unsupported_method_chain"`` (a method that uses the model, for TCR
+            chains), ``"method_unavailable"`` (a method that uses the model, in a build
+            without the feature) or ``"invalid_min_confidence"``.
     """
 
     def __init__(

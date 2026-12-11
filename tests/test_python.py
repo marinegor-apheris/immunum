@@ -2,6 +2,7 @@ import immunum
 import json
 import pytest
 import pickle
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -659,3 +660,29 @@ class TestAnarciiMethod:
         assert result.error is None
         assert result.chain == "H"
         assert 0.0 < result.confidence < 0.5
+
+    def test_the_model_runs_on_one_thread(self, anarcii):
+        # The model must never use threads of its own: parallelism is Polars' alone. While it
+        # numbers, the CPU time of the whole process stays close to its wall time, and on Linux
+        # the process has started no thread.
+        def os_threads():
+            try:
+                with open("/proc/self/status") as status:
+                    lines = [line for line in status if line.startswith("Threads:")]
+            except OSError:
+                return None
+            return int(lines[0].split()[1]) if lines else None
+
+        numbered = [
+            case["sequence"] for case in ANARCII_GOLDEN if case["error"] is None
+        ]
+        before = os_threads()
+        anarcii.number(numbered[0])
+        start, cpu_start = time.perf_counter(), time.process_time()
+        for sequence in numbered * 4:
+            anarcii.number(sequence)
+        wall, cpu = time.perf_counter() - start, time.process_time() - cpu_start
+
+        assert cpu < 1.5 * wall, f"CPU time {cpu:.2f} s for {wall:.2f} s of wall time"
+        if before is not None:
+            assert os_threads() == before

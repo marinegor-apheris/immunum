@@ -8,11 +8,13 @@ immunum can number a sequence in two ways, chosen per annotator with `method`:
   Informatics Group, is a small transformer that reads a sequence and writes an IMGT position
   for every residue. immunum runs the antibody model of its "accuracy" mode with the same weights
   as the Python package, on the CPU, through the [Burn](https://burn.dev) library.
-- `anarcii_legacy`: the first integration of that model. It numbers exactly as `anarcii`
-  does.
+- `anarcii_legacy`: the same model, with ANARCII's own rules applied after it, so that it
+  refuses a sequence exactly when the ANARCII package refuses it.
 
 Both produce IMGT positions, and the other schemes are derived from them the same way, so
 `scheme`, segmentation and the region boundaries work as before whichever method you choose.
+With `anarcii`, the model only aligns the sequence: immunum then applies its numbering rules
+and its `min_confidence`, as it does after its own alignment.
 
 ## Enabling it
 
@@ -98,31 +100,52 @@ alignment would find its domains one by one.
 chain. If that chain is not among the annotator's `chains`, the sequence gets `chain_mismatch`
 instead of being numbered as another chain.
 
-**Confidence means something else.** With this method it is the model's own score divided by 30,
-and no higher than 1. The score is the mean of the model's top logit over the residues it
+**Confidence means something else.** With these methods it is the model's own score divided by
+30, and no higher than 1. The score is the mean of the model's top logit over the residues it
 numbered, so it says how sure the model was, not how typical the sequence is. Most antibody
 chains score above 30 and get a confidence of 1.0.
 
-The model refuses a sequence whose score is below 15, which is a confidence of 0.5, the default
-`min_confidence`. Such a sequence gets `low_confidence` whatever `min_confidence` you pass, and
-its `error` carries the model's reason and score:
+With `anarcii`, `min_confidence` applies to that confidence as it does to alignment. A
+sequence the model is unsure about is refused when its confidence is below it, and numbered
+when it is not:
 
 ```python
 from immunum import Annotator
 
-gfp = "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTFSYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNV"
+gfp = "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTFSYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNFNSHNV"
 
-annotator = Annotator(chains=["ig"], scheme="imgt", min_confidence=0.0, method="anarcii")
-result = annotator.number(gfp)
-print(result.error_kind)  # low_confidence
-print(result.error)       # the anarcii model did not number the sequence: Score less than cut off. (score 12.42)
+strict = Annotator(chains=["ig"], scheme="imgt", method="anarcii")
+print(strict.number(gfp).error_kind)  # low_confidence
+
+lenient = Annotator(chains=["ig"], scheme="imgt", min_confidence=0.0, method="anarcii")
+print(round(lenient.number(gfp).confidence, 3))  # 0.414
 ```
 
-A `min_confidence` above 0.5 does apply: a chain whose confidence is below it gets
-`low_confidence` with the confidence and your threshold in `error`.
+`anarcii_legacy` keeps ANARCII's own rule instead. It refuses every sequence whose score is
+below 15, which is a confidence of 0.5, whatever `min_confidence` is, and its `error` carries
+the model's reason and score:
+
+```python
+from immunum import Annotator
+
+gfp = "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTFSYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNFNSHNV"
+
+legacy = Annotator(chains=["ig"], scheme="imgt", min_confidence=0.0, method="anarcii_legacy")
+result = legacy.number(gfp)
+print(result.error_kind)  # low_confidence
+print(result.error)  # the anarcii model did not number the sequence: Score less than cut off. (score 12.42)
+```
 
 **Lower case and unusual letters.** The model reads the 20 standard amino acids and `X`. Any
 other letter is read as `X`, as it is by alignment.
+
+## Threads
+
+One numbering always runs on one thread. Burn's own threading is switched off in immunum's
+build, and the annotator starts no threads, whether it is called from Rust, from Python or
+from the command line. To number many sequences in parallel, use the Polars expressions:
+Polars runs one numbering per worker thread of its own thread pool, and nothing else decides
+the parallelism.
 
 ## Speed
 
@@ -149,8 +172,8 @@ benchmark-anarcii` measures the two methods of immunum against each other.
 
 ## Accuracy
 
-Both methods were measured against the reference numberings in `fixtures/validation`, under
-IMGT, with the comparison immunum's own validation uses: a residue is right when it gets the
+Alignment and `anarcii` were measured against the reference numberings in
+`fixtures/validation`, under IMGT, with the comparison immunum's own validation uses: a residue is right when it gets the
 position the reference gives it, and a sequence is numbered exactly when every one of its
 residues is right.
 

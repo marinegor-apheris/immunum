@@ -8,27 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- A second numbering method, `anarcii`: a port of the ANARCII model (Oxford Protein Informatics
-  Group), which numbers antibody chains with trained weights instead of alignment. It is off by
-  default and needs the `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and
-  the `immunum` command it installs are built with it. Choose it with `method`:
-  `Annotator(..., method="anarcii")` in Python, `method="anarcii"` on a Polars expression,
-  `--method anarcii` on the command line and `Annotator::with_method` in Rust; `anarcii_legacy` is a second name for it. The documentation
-  has a page for it, "The ANARCII method".
-  - It numbers heavy, kappa and lambda chains of at most 200 residues. On every antibody sequence
-    of the validation data its chain, IMGT positions with insertion letters and numbered residues
-    equal what the ANARCII package gives, and its score is within 0.01 of the package's. Numbered
-    against the reference numberings of the validation data under IMGT, it gets 99.998% of the
-    residues right, where alignment gets 99.995%, and numbers 99.93% of the sequences exactly,
-    where alignment numbers 99.79%.
-  - Its `confidence` is the model's score divided by 30, and at most 1. The model refuses a
-    sequence that scores below 15, so with this method `min_confidence` below the default of 0.5
-    has no effect.
+- Two more numbering methods, `anarcii` and `anarcii_legacy`: ports of the ANARCII model
+  (Oxford Protein Informatics Group), which numbers antibody chains with trained weights instead
+  of alignment. They are off by default and need the `anarcii` Cargo feature and Rust 1.95 or
+  newer; the Python package and the `immunum` command it installs are built with them. Choose one
+  with `method`: `Annotator(..., method="anarcii")` in Python, `method="anarcii"` on a Polars
+  expression, `--method anarcii` on the command line and `Annotator::with_method` in Rust. The
+  documentation has a page for them, "The ANARCII method".
+  - `anarcii` uses the model only to align the sequence. immunum then applies its numbering
+    rules and its `min_confidence`, as it does after its own alignment.
+  - `anarcii_legacy` applies ANARCII's own rules after the model as well, so it refuses a
+    sequence exactly when the ANARCII package does.
+  - Both number heavy, kappa and lambda chains of at most 200 residues. On every antibody
+    sequence of the validation data their chain, IMGT positions with insertion letters and
+    numbered residues equal what the ANARCII package gives, and their score is within 0.01 of
+    the package's. Numbered against the reference numberings of the validation data under IMGT,
+    they get 99.998% of the residues right, where alignment gets 99.995%, and number 99.93% of
+    the sequences exactly, where alignment numbers 99.79%.
+  - Their `confidence` is the model's score divided by 30, and at most 1. With `anarcii`,
+    `min_confidence` applies to it as to any other confidence. With `anarcii_legacy`, a sequence
+    that scores below 15 is refused whatever `min_confidence` is.
   - New error kinds. When an annotator is built: `invalid_method` (an unknown method name),
-    `unsupported_method_chain` (the method for a TCR chain) and `method_unavailable` (the method
-    in a build without the feature). For a sequence: `sequence_too_long` (past the 200 residues)
-    and `chain_mismatch` (the model called a chain outside the annotator's chains). A sequence the
-    model refuses gets `low_confidence`, with the model's reason and score in the message.
+    `unsupported_method_chain` (a method that uses the model, for a TCR chain) and
+    `method_unavailable` (a method that uses the model, in a build without the feature). For a
+    sequence: `sequence_too_long` (past the 200 residues) and `chain_mismatch` (the model called
+    a chain outside the annotator's chains). A sequence the model cannot number gets
+    `low_confidence`, with the model's reason and score in the message.
   - The weights are embedded in the binary and redistributed under ANARCII's BSD-3-Clause
     licence; the notice is in `resources/anarcii/LICENSE-ANARCII`.
   - Burn is pinned to 0.22.1 and the model runs on its `flex` CPU backend. Unoptimised builds
