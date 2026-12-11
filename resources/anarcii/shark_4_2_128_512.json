@@ -1,0 +1,429 @@
+{
+  "source": "https://github.com/oxpig/ANARCII",
+  "commit": "785a131",
+  "license": "BSD-3-Clause",
+  "parameter_count": 1017608,
+  "tensors": [
+    {
+      "name": "encoder.tok_embedding.weight",
+      "shape": [
+        25,
+        128
+      ]
+    },
+    {
+      "name": "encoder.pos_embedding.weight",
+      "shape": [
+        210,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.self_attn_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.self_attn_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.ff_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.ff_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.self_attention.multihead_attn.in_proj_weight",
+      "shape": [
+        384,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.self_attention.multihead_attn.in_proj_bias",
+      "shape": [
+        384
+      ]
+    },
+    {
+      "name": "encoder.layers.0.self_attention.multihead_attn.out_proj.weight",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.self_attention.multihead_attn.out_proj.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.positionwise_feedforward.fc_1.weight",
+      "shape": [
+        512,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.0.positionwise_feedforward.fc_1.bias",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "name": "encoder.layers.0.positionwise_feedforward.fc_2.weight",
+      "shape": [
+        128,
+        512
+      ]
+    },
+    {
+      "name": "encoder.layers.0.positionwise_feedforward.fc_2.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.self_attn_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.self_attn_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.ff_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.ff_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.self_attention.multihead_attn.in_proj_weight",
+      "shape": [
+        384,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.self_attention.multihead_attn.in_proj_bias",
+      "shape": [
+        384
+      ]
+    },
+    {
+      "name": "encoder.layers.1.self_attention.multihead_attn.out_proj.weight",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.self_attention.multihead_attn.out_proj.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.positionwise_feedforward.fc_1.weight",
+      "shape": [
+        512,
+        128
+      ]
+    },
+    {
+      "name": "encoder.layers.1.positionwise_feedforward.fc_1.bias",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "name": "encoder.layers.1.positionwise_feedforward.fc_2.weight",
+      "shape": [
+        128,
+        512
+      ]
+    },
+    {
+      "name": "encoder.layers.1.positionwise_feedforward.fc_2.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.tok_embedding.weight",
+      "shape": [
+        136,
+        128
+      ]
+    },
+    {
+      "name": "decoder.pos_embedding.weight",
+      "shape": [
+        210,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.self_attn_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.self_attn_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.enc_attn_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.enc_attn_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.ff_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.ff_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.self_attention.multihead_attn.in_proj_weight",
+      "shape": [
+        384,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.self_attention.multihead_attn.in_proj_bias",
+      "shape": [
+        384
+      ]
+    },
+    {
+      "name": "decoder.layers.0.self_attention.multihead_attn.out_proj.weight",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.self_attention.multihead_attn.out_proj.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.encoder_attention.multihead_attn.in_proj_weight",
+      "shape": [
+        384,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.encoder_attention.multihead_attn.in_proj_bias",
+      "shape": [
+        384
+      ]
+    },
+    {
+      "name": "decoder.layers.0.encoder_attention.multihead_attn.out_proj.weight",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.encoder_attention.multihead_attn.out_proj.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.positionwise_feedforward.fc_1.weight",
+      "shape": [
+        512,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.0.positionwise_feedforward.fc_1.bias",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "name": "decoder.layers.0.positionwise_feedforward.fc_2.weight",
+      "shape": [
+        128,
+        512
+      ]
+    },
+    {
+      "name": "decoder.layers.0.positionwise_feedforward.fc_2.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.self_attn_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.self_attn_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.enc_attn_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.enc_attn_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.ff_layer_norm.weight",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.ff_layer_norm.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.self_attention.multihead_attn.in_proj_weight",
+      "shape": [
+        384,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.self_attention.multihead_attn.in_proj_bias",
+      "shape": [
+        384
+      ]
+    },
+    {
+      "name": "decoder.layers.1.self_attention.multihead_attn.out_proj.weight",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.self_attention.multihead_attn.out_proj.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.encoder_attention.multihead_attn.in_proj_weight",
+      "shape": [
+        384,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.encoder_attention.multihead_attn.in_proj_bias",
+      "shape": [
+        384
+      ]
+    },
+    {
+      "name": "decoder.layers.1.encoder_attention.multihead_attn.out_proj.weight",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.encoder_attention.multihead_attn.out_proj.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.positionwise_feedforward.fc_1.weight",
+      "shape": [
+        512,
+        128
+      ]
+    },
+    {
+      "name": "decoder.layers.1.positionwise_feedforward.fc_1.bias",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "name": "decoder.layers.1.positionwise_feedforward.fc_2.weight",
+      "shape": [
+        128,
+        512
+      ]
+    },
+    {
+      "name": "decoder.layers.1.positionwise_feedforward.fc_2.bias",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "name": "decoder.fc_out.weight",
+      "shape": [
+        136,
+        128
+      ]
+    },
+    {
+      "name": "decoder.fc_out.bias",
+      "shape": [
+        136
+      ]
+    }
+  ]
+}
