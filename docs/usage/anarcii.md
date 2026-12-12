@@ -11,6 +11,13 @@ immunum can number a sequence in two ways, chosen per annotator with `method`:
   weights as the Python package, on the CPU, through the [Burn](https://burn.dev) library.
 - The `burn_*` methods: the same models, used only to align the sequence. immunum then applies
   its numbering rules and its `min_confidence`, as it does after its own alignment.
+- The `nat` method: immunum's own single-pass model, trained on the corpus in `data/` from the
+  ANARCII teachers' labelings. One encoder pass labels every residue and two tail slots at
+  once — the chain it numbers as, and the species it saw — and the numbering is read off with a
+  Viterbi that forbids the IMGT numbers from decreasing, so a numbering can never step
+  backwards. The chains the annotator was built with are infilled into the chain call: the
+  model can only call one of them, so it cannot disagree with the annotator's chain
+  configuration.
 
 The models come in antibody, TCR and VNAR (``shark'') variants, each in ANARCII's
 "accuracy" and "speed" modes where it ships one (there is no VNAR speed model):
@@ -22,6 +29,7 @@ The models come in antibody, TCR and VNAR (``shark'') variants, each in ANARCII'
 | `anarcii_tcr`, `burn_tcr` | TCR "accuracy" | TRA, TRB, TRG, TRD |
 | `anarcii_tcr_speed`, `burn_tcr_speed` | TCR "speed" | TRA, TRB, TRG, TRD |
 | `anarcii_vnar`, `burn_vnar` | VNAR ("shark") | IGH |
+| `nat` | the single-pass model | IGH, IGK, IGL, TRA, TRB, TRG, TRD |
 
 `anarcii`, `anarcii_legacy` and `burn` are aliases of `anarcii_antibody`,
 `anarcii_antibody` and `burn_antibody`.

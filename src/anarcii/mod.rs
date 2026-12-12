@@ -15,10 +15,14 @@
 //! backend also produces, so the numbering schemes are applied by the same code for both backends.
 
 mod decode;
-mod model;
-mod postprocess;
-mod tokenizer;
-mod weights;
+
+// The single-pass backend (`nat`) reuses this module's encoder, its input tokenizer,
+// its post-processing and its weight loading — their formats are the shared ground
+// the two backends stand on — so those submodules are reachable from the whole crate.
+pub(crate) mod model;
+pub(crate) mod postprocess;
+pub(crate) mod tokenizer;
+pub(crate) mod weights;
 
 use crate::alignment::AlignedPosition;
 use crate::types::Chain;
@@ -51,11 +55,13 @@ pub(crate) enum ModelKind {
 }
 
 impl crate::types::Method {
-    /// The checkpoint this method numbers with, `None` for alignment.
+    /// The checkpoint this method numbers with, `None` for alignment and for the
+    /// single-pass model, which has its own checkpoint outside the ANARCII suite.
     pub(crate) fn model_kind(self) -> Option<ModelKind> {
         use crate::types::Method;
         Some(match self {
             Method::Alignment => return None,
+            Method::Nat => return None,
             Method::AnarciiAntibody | Method::BurnAntibody => ModelKind::AntibodyAccuracy,
             Method::AnarciiAntibodySpeed | Method::BurnAntibodySpeed => ModelKind::AntibodySpeed,
             Method::AnarciiTcr | Method::BurnTcr => ModelKind::TcrAccuracy,

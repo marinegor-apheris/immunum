@@ -225,7 +225,7 @@ pub struct Encoder {
 impl Encoder {
     /// The reference's forward: the token embedding scaled by `sqrt(HIDDEN)` plus the
     /// positional embedding, then every layer.
-    fn forward(&self, src: Tensor<2, Int>) -> Tensor<3> {
+    pub(crate) fn forward(&self, src: Tensor<2, Int>) -> Tensor<3> {
         let [_, length] = src.dims();
         let positions =
             Tensor::<1, Int>::arange(0..length as i64, &src.device()).reshape([1, length]);

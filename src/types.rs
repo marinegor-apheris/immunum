@@ -277,6 +277,18 @@ pub enum Method {
         ascii_case_insensitive
     )]
     BurnVnar,
+
+    /// The single-pass model trained on the corpus in `data/` (`anarcii` feature).
+    /// One encoder pass per sequence, the numbering read off with a Viterbi that
+    /// forbids the IMGT numbers from decreasing, and the chains the annotator was
+    /// built with infilled into the chain call. Numbers every chain the corpus
+    /// covers, antibody and TCR alike.
+    #[strum(
+        to_string = "nat",
+        serialize = "nat",
+        ascii_case_insensitive
+    )]
+    Nat,
 }
 
 impl Method {
@@ -313,6 +325,8 @@ impl Method {
             | Method::BurnTcr
             | Method::BurnTcrSpeed => TCR_CHAINS.contains(&chain),
             Method::AnarciiVnar | Method::BurnVnar => chain == Chain::IGH,
+            // The single-pass model carries every chain in its one vocabulary.
+            Method::Nat => ALL_CHAINS.contains(&chain),
         }
     }
 
@@ -329,6 +343,7 @@ impl Method {
             | Method::BurnTcr
             | Method::BurnTcrSpeed => "TCR (TRA, TRB, TRG, TRD)",
             Method::AnarciiVnar | Method::BurnVnar => "heavy (IGH)",
+            Method::Nat => "antigen receptors (IGH, IGK, IGL, TRA, TRB, TRG, TRD)",
         }
     }
 
@@ -346,6 +361,7 @@ impl Method {
             Method::BurnTcr => "burn_tcr",
             Method::BurnTcrSpeed => "burn_tcr_speed",
             Method::BurnVnar => "burn_vnar",
+            Method::Nat => "nat",
         }
     }
 }

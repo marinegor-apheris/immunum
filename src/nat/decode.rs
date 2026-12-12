@@ -1,0 +1,598 @@
+//! The single-pass inference: one forward pass, the two slot calls, and the Viterbi.
+//!
+//! The pass follows the design: the encoder reads the sequence and the two slots at
+//! once, the head scores every label at every position, and the numbering is read off
+//! in plain Rust — a chain call at the chain slot, a species call at the species slot,
+//! and a Viterbi over the residue positions that forbids the IMGT numbers from going
+//! backwards. That constraint is the point of the redesign: a sequence-to-sequence
+//! model can number backwards, and nothing in its decoder stops it; here a decrease
+//! costs more than it can win back, so it never survives the read-off.
+//!
+//! One refinement on the design's "the number may not decrease": the Viterbi's
+//! position labels increase strictly. Two residues never share an integer position —
+//! insertions are what sit between them — and a repeated position is exactly what the
+//! post-processing rejects as a duplicate, so the stricter read-off only ever avoids
+//! numberings that would be refused anyway.
+//!
+//! What the Viterbi reads and writes is the label stream the ANARCII post-processing
+//! already consumes: one chain call, then one label per residue. The translation is
+//! small because the vocabularies agree everywhere but the chain letters, and the
+//! species call, which has no ANARCII counterpart, never enters the stream.
+
+
+
+use crate::alignment::AlignedPosition;
+use crate::anarcii::postprocess;
+use crate::anarcii::tokenizer::encode;
+use crate::anarcii::{Failure, ModelKind, ModelNumbering, MAX_SEQUENCE_LENGTH};
+use crate::nat::weights;
+use crate::nat::{
+    chain_id, chain_of_id, Chain, NatOptions, NatNumbering, Species, CHAIN_LETTERS, CHAIN_SLOT,
+    EOS, INSERTION, LAST_CHAIN_LETTER, OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT,
+};
+
+/// The cost, in log-probability units, of the DP's SKIP transition once a position has
+/// been chosen: the shipping walk breaks there, so this is the decode-time penalty for
+/// early termination. 0 disables it (the unconstrained best path).
+pub(crate) const SKIP_BREAK_PENALTY: f32 = 3.0;
+
+/// Numbers `sequence` with the single-pass model, or says why it couldn't.
+///
+/// The chain call is restricted to `options.allowed_chains` when it is not empty, the
+/// way the annotator infills the chains it was built with; the species call is
+/// restricted to `options.allowed_species` the same way, when it is given. Like the
+/// [`align`](crate::anarcii::align) of the ANARCII backend, no rule on the score is
+/// applied here: the score is reported, and the annotator compares the confidence it
+/// gives with its own minimum.
+pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering, Failure> {
+    // The model reads a bounded context, so anything longer is refused before it runs,
+    // as the ANARCII backend refuses it.
+    if sequence.len() > MAX_SEQUENCE_LENGTH {
+        return Err(Failure {
+            score: 0.0,
+            reason: format!("Sequence is longer than {MAX_SEQUENCE_LENGTH} residues."),
+        });
+    }
+
+    let device = weights::device();
+    let model = weights::model(&device);
+
+    // The input ids: `[<SOS>, residues, <EOS>]` with the two slots after them.
+    let src = encode(sequence);
+    let residues = src.len() - 2;
+    let mut input = src.clone();
+    input.push(CHAIN_SLOT);
+    input.push(SPECIES_SLOT);
+    let logits = model.logits(&input, &device);
+    let row = |position: usize| &logits[position * OUTPUT_VOCAB..(position + 1) * OUTPUT_VOCAB];
+
+    // The chain call from the chain slot's row, and the species call from its own.
+    let chain = chain_call(row(residues + 2), &options.allowed_chains);
+    let species = species_call(row(residues + 3), options.allowed_species.as_deref());
+
+    // The per-residue labels, read off with the monotonic Viterbi. Row 0 is the
+    // `<SOS>`, the residues sit at rows 1 to `residues`, and the `<EOS>` at
+    // `residues + 1` labels nothing.
+    let emissions: Vec<Vec<f32>> = (1..=residues)
+        .map(|position| log_softmax(row(position)))
+        .collect();
+    let labels = viterbi(&emissions);
+
+    // The stream post-processing reads: the chain call first, then one label per
+    // residue, then the end of the numbering. The top logit of a step is the largest
+    // logit of the row that produced it, over the whole vocabulary — every residue
+    // label scores its own row — which keeps the score's meaning: the mean of the top
+    // logits over the steps that count.
+    let mut predicted = Vec::with_capacity(src.len());
+    let mut top_logits = Vec::with_capacity(src.len());
+    predicted.push(chain_id(chain));
+    top_logits.push(max_of(row(residues + 2)));
+    for (label, position) in labels.into_iter().zip(1..=residues) {
+        predicted.push(label);
+        top_logits.push(max_of(row(position)));
+    }
+    predicted.resize(src.len(), EOS);
+    top_logits.resize(src.len(), 0.0);
+
+    // The per-kind vocabulary the chain call decides, and the ids translated into it.
+    let kind = kind_of(chain);
+    translate(&mut predicted, chain);
+
+    let numbering = postprocess::align(&src, &predicted, &top_logits, kind)?;
+    // One state per numbered residue: the position, or an insertion between positions.
+    let states: Vec<AlignedPosition> = numbering
+        .numbering
+        .iter()
+        .filter(|entry| entry.residue != '-')
+        .map(|entry| match entry.insertion {
+            Some(_) => AlignedPosition::Insertion(),
+            None => AlignedPosition::Aligned(entry.position),
+        })
+        .collect();
+    // The reference can report a `query_end` past the last residue it placed when the
+    // sequence runs on past IMGT 128. The result's `query_end` is the last numbered
+    // residue, so the span and the states agree.
+    let query_end = numbering.query_start + states.len().saturating_sub(1);
+    Ok(NatNumbering {
+        inner: ModelNumbering {
+            chain: numbering.chain,
+            score: numbering.score,
+            query_start: numbering.query_start,
+            query_end,
+            states,
+        },
+        species,
+    })
+}
+
+/// The largest logit of a row, over the whole vocabulary.
+fn max_of(row: &[f32]) -> f32 {
+    row.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// The log-softmax of a row, over the whole vocabulary: the emissions the Viterbi
+/// adds up.
+fn log_softmax(row: &[f32]) -> Vec<f32> {
+    let max = max_of(row);
+    let sum: f32 = row.iter().map(|logit| (logit - max).exp()).sum();
+    let normalizer = max + sum.ln();
+    row.iter().map(|logit| logit - normalizer).collect()
+}
+
+/// The chain call: the best-scoring chain letter among the allowed ones.
+///
+/// Masking the disallowed letters to negative infinity before an argmax, as the design
+/// describes it, is this loop: only the allowed letters are ever considered. An empty
+/// allow-list considers them all.
+fn chain_call(row: &[f32], allowed: &[Chain]) -> Chain {
+    let mut best: Option<(f32, Chain)> = None;
+    for id in CHAIN_LETTERS..=LAST_CHAIN_LETTER {
+        let Some(chain) = chain_of_id(id) else {
+            continue;
+        };
+        if !allowed.is_empty() && !allowed.contains(&chain) {
+            continue;
+        }
+        let score = row[usize::from(id)];
+        if best.is_none_or(|(best, _)| score > best) {
+            best = Some((score, chain));
+        }
+    }
+    best.map(|(_, chain)| chain)
+        .expect("every chain has a letter, so the allow-list is never empty of them")
+}
+
+/// The species call: the best-scoring species token among the allowed ones, or every
+/// one of them when nothing is pinned.
+fn species_call(row: &[f32], allowed: Option<&[Species]>) -> Species {
+    let mut best: Option<(f32, Species)> = None;
+    for species in SPECIES_NAMES {
+        if let Some(allowed) = allowed {
+            if !allowed.contains(&species) {
+                continue;
+            }
+        }
+        let score = row[usize::from(species.id())];
+        if best.is_none_or(|(best, _)| score > best) {
+            best = Some((score, species));
+        }
+    }
+    best.map(|(_, species)| species)
+        .expect("the species vocabulary is never empty")
+}
+
+/// The ANARCII checkpoint whose vocabulary reads the chain call: the antibody one for
+/// H, L and K, the TCR one for A, B, G and D. The residue labels share their ids with
+/// both vocabularies; only the chain letters sit elsewhere.
+fn kind_of(chain: Chain) -> ModelKind {
+    match chain {
+        Chain::IGH | Chain::IGL | Chain::IGK => ModelKind::AntibodyAccuracy,
+        Chain::TRA | Chain::TRB | Chain::TRG | Chain::TRD => ModelKind::TcrAccuracy,
+    }
+}
+
+/// Moves the chain letters of `predicted` into the per-kind vocabulary `kind_of`
+/// chose: in the antibody vocabulary the antibody letters already agree, and the TCR
+/// letters sit three ids lower. Only the chain call can be a chain letter — the
+/// Viterbi never writes one — but a TCR translation moves any that appears, so a
+/// stray one still reads as what it is.
+fn translate(predicted: &mut [u16], chain: Chain) {
+    if matches!(chain, Chain::TRA | Chain::TRB | Chain::TRG | Chain::TRD) {
+        for id in predicted.iter_mut() {
+            if (CHAIN_LETTERS + 3..=LAST_CHAIN_LETTER).contains(id) {
+                *id -= 3;
+            }
+        }
+    }
+}
+
+/// One step of the read-off: the label the best path chose at a row, and the numeric
+/// position it was at before the row.
+#[derive(Clone, Copy, Default)]
+struct Choice {
+    /// The label id the path chose at this row.
+    label: u16,
+    /// The numeric position the path was at before this row, 0 for none.
+    previous: u8,
+}
+
+/// Reads one label per row of `emissions` off with the Viterbi, over the labels a
+/// residue can carry: [`SKIP`], the IMGT positions and [`INSERTION`].
+///
+/// The dynamic program's state is the position the path has reached, from none to 128.
+/// A position label moves the state strictly upwards — two residues never share an
+/// integer position, and the post-processing rejects a repeated one as a duplicate.
+/// `<SKIP>` and the insertion token leave the state alone, and the insertion token
+/// needs a position to attach to, so it cannot open the numbering. Every path's score
+/// is the sum of its emissions; the best one is traced back through the choices.
+///
+/// The emissions are log-softmax'd per row, so the sums are log-probabilities and the
+/// best path is the most likely one under the constraint — not the per-position
+/// argmax, which the constraint can overrule.
+/// Whether an insertion run may anchor at IMGT `position`, the Viterbi's state when it
+/// considers an insertion label. The anchor is the position before the run, and inside a
+/// CDR only the third residue of each CDR may anchor one — any other in-range anchor is
+/// what the post-processing refuses the whole numbering for ("Forbidden cdr insertion
+/// predicted"). Masking those transitions in the DP lets the path take its next-best
+/// choice there instead of producing a numbering that is refused whole.
+fn insertion_anchor_is_legal(position: u8) -> bool {
+    use postprocess::{CDR_INSERTION_STARTS, CDR_RANGES};
+    CDR_INSERTION_STARTS.contains(&position)
+        || !CDR_RANGES
+            .iter()
+            .any(|&(start, end)| (start..=end).contains(&position))
+}
+
+pub(crate) fn viterbi(emissions: &[Vec<f32>]) -> Vec<u16> {
+    /// The states: no position yet, then 1 to 128.
+    const STATES: usize = 129;
+    /// The label id of IMGT position `position`.
+    const fn position_id(position: u8) -> u16 {
+        POSITIONS + position as u16 - 1
+    }
+
+    // The best score of a path over the rows so far, ending at each state, and every
+    // row's choices, which the backtrace walks from the end.
+    let mut best = [f32::NEG_INFINITY; STATES];
+    best[0] = 0.0;
+    let mut tables: Vec<[Choice; STATES]> = Vec::with_capacity(emissions.len());
+
+    for row in emissions {
+        let emission = |id: u16| row[usize::from(id)];
+        let mut next = [f32::NEG_INFINITY; STATES];
+        let mut next_choices = [Choice::default(); STATES];
+
+        // A position label: reachable from any strictly smaller state, which is a
+        // running maximum over the previous states.
+        let mut best_so_far = f32::NEG_INFINITY;
+        let mut best_previous = 0u8;
+        for position in 1..=128u8 {
+            let state = usize::from(position);
+            if best[state - 1] > best_so_far {
+                best_so_far = best[state - 1];
+                best_previous = (state - 1) as u8;
+            }
+            let score = emission(position_id(position)) + best_so_far;
+            if score > next[state] {
+                next[state] = score;
+                next_choices[state] = Choice {
+                    label: position_id(position),
+                    previous: best_previous,
+                };
+            }
+        }
+
+        // `<SKIP>` and, once a position exists, the insertion token: the state stays.
+        for (state, score) in best.iter().enumerate() {
+            if *score == f32::NEG_INFINITY {
+                continue;
+            }
+            // The shipping walk breaks at the first SKIP once numbering has started, so
+            // that transition is where an early-terminated numbering is actually chosen.
+            // Charging it `SKIP_BREAK_PENALTY` in the DP makes the path break only when
+            // continuing really wins — the loss cannot express this, because the penalty
+            // applies to the *predicted* SKIP, not to a true-SKIP target row (which the
+            // teacher almost never has inside a span).
+            let skip = emission(SKIP) + score - if state > 0 { SKIP_BREAK_PENALTY } else { 0.0 };
+            if skip > next[state] {
+                next[state] = skip;
+                next_choices[state] = Choice {
+                    label: SKIP,
+                    previous: state as u8,
+                };
+            }
+            if state > 0 && insertion_anchor_is_legal(state as u8) {
+                let insertion = emission(INSERTION) + score;
+                if insertion > next[state] {
+                    next[state] = insertion;
+                    next_choices[state] = Choice {
+                        label: INSERTION,
+                        previous: state as u8,
+                    };
+                }
+            }
+        }
+
+        best = next;
+        tables.push(next_choices);
+    }
+
+    // The best final state, and the path back through every row's choices.
+    let mut state = (0..STATES)
+        .max_by(|a, b| best[*a].total_cmp(&best[*b]))
+        .expect("the states are never empty");
+    let mut labels = vec![EOS; emissions.len()];
+    for (index, table) in tables.iter().enumerate().rev() {
+        let choice = table[state];
+        labels[index] = choice.label;
+        state = usize::from(choice.previous);
+    }
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of emissions from sparse `(id, value)` pairs; every other label scores
+    /// negative infinity, so only the listed ones are ever chosen.
+    fn row(entries: &[(u16, f32)]) -> Vec<f32> {
+        let mut row = vec![f32::NEG_INFINITY; OUTPUT_VOCAB];
+        for (id, value) in entries {
+            row[usize::from(*id)] = *value;
+        }
+        row
+    }
+
+    /// The label id of IMGT position `position`, for the tests.
+    fn position(position: u8) -> u16 {
+        POSITIONS + position as u16 - 1
+    }
+
+    #[test]
+    fn an_empty_row_list_labels_nothing() {
+        assert!(viterbi(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_best_legal_path_beats_the_greedy_one_when_the_greedy_one_descends() {
+        // Greedy picks 5, 3, 6; 3 descends below 5, so the Viterbi must pay for 8 at
+        // the last row — 6 again would be the duplicate the post-processing rejects —
+        // and 5, 6, 8 at -0.1 - 2.0 - 1.0 beats every other legal path, among them
+        // 1, 3, 6 at -3.0 - 0.1 - 0.1.
+        let emissions = vec![
+            row(&[(position(5), -0.1), (position(1), -3.0), (SKIP, -8.0)]),
+            row(&[(position(3), -0.1), (position(6), -2.0), (SKIP, -8.0)]),
+            row(&[(position(6), -0.1), (position(8), -1.0), (SKIP, -8.0)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(
+            labels,
+            vec![position(5), position(6), position(8)],
+            "the descent from 5 to 3 is forbidden"
+        );
+    }
+
+    #[test]
+    fn an_insertion_never_opens_the_numbering() {
+        // The first row's best label is the insertion token, but no position has been
+        // reached, so the path takes the second best, a position, and the next row
+        // continues upward from it.
+        let emissions = vec![
+            row(&[(INSERTION, -0.1), (position(7), -1.0), (SKIP, -5.0)]),
+            row(&[(position(8), -0.1), (position(7), -2.0), (SKIP, -5.0)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(labels, vec![position(7), position(8)]);
+    }
+
+    #[test]
+    fn an_insertion_after_a_position_attaches_to_it() {
+        let emissions = vec![
+            row(&[(position(7), -0.5), (SKIP, -5.0)]),
+            row(&[(INSERTION, -0.1), (SKIP, -5.0)]),
+            row(&[(position(8), -0.5), (SKIP, -5.0)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(labels, vec![position(7), INSERTION, position(8)]);
+    }
+
+    #[test]
+    fn a_skip_keeps_the_position_and_can_precede_it() {
+        // A SKIP before the first position is free; the path opens at 9 and continues.
+        let emissions = vec![
+            row(&[(SKIP, -0.1)]),
+            row(&[(position(9), -0.2), (SKIP, -1.5)]),
+            row(&[(position(10), -0.2)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(labels, vec![SKIP, position(9), position(10)]);
+    }
+
+    #[test]
+    fn a_skip_after_a_position_pays_the_break_penalty() {
+        // Without the penalty the greedy path 9, skip, 10 (-0.7) would beat
+        // 9, 10, 11 (-1.2); with it, the internal skip costs SKIP_BREAK_PENALTY and the
+        // unbroken path wins.
+        let emissions = vec![
+            row(&[(position(9), -0.1)]),
+            row(&[(SKIP, -0.5), (position(10), -1.0)]),
+            row(&[(position(10), -0.1), (position(11), -0.1)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(labels, vec![position(9), position(10), position(11)]);
+    }
+
+    #[test]
+    fn an_insertion_never_anchors_inside_a_cdr_but_outside_its_starts() {
+        // The greedy path anchors the insertion at 31, mid-CDR-1 — the anchor the
+        // post-processing refuses whole numberings over. The strict read-off pays for
+        // the position at the second row instead, and the run anchors at 32, legal.
+        let emissions = vec![
+            row(&[(position(31), -0.1)]),
+            row(&[(position(32), -1.2), (INSERTION, -0.1)]),
+            row(&[(position(32), -0.1), (INSERTION, -0.3)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(labels, vec![position(31), position(32), INSERTION]);
+    }
+
+    #[test]
+    fn a_position_label_is_not_repeated_even_across_a_skip() {
+        // Without the penalty the greedy path 5, skip, 5 would be legal-but-duplicate;
+        // with it, the path skips before numbering opens and takes 5 at the last row:
+        // skip, skip, 5 = -3.2 beats skip, skip, 6 = -3.3 and 5, skip, 6 = -3.4.
+        let emissions = vec![
+            row(&[(position(5), -0.1), (SKIP, -3.0)]),
+            row(&[(SKIP, -0.1)]),
+            row(&[(position(5), -0.1), (position(6), -0.2)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert_eq!(labels, vec![SKIP, SKIP, position(5)]);
+    }
+
+    #[test]
+    fn the_positions_never_decrease_whatever_the_emissions() {
+        // A property of the read-off over the stub model's real emissions: whatever
+        // the random weights score, the path never descends and never repeats.
+        let device = weights::device();
+        let model = weights::load(&device);
+        let sequence = "QVQLVQSGAEVKKPGASVKVSCKASGYTFT".repeat(3);
+        let src = encode(&sequence);
+        let mut input = src.clone();
+        input.push(CHAIN_SLOT);
+        input.push(SPECIES_SLOT);
+        let logits = model.logits(&input, &device);
+        let residues = src.len() - 2;
+        let emissions: Vec<Vec<f32>> = (1..=residues)
+            .map(|position| {
+                log_softmax(&logits[position * OUTPUT_VOCAB..(position + 1) * OUTPUT_VOCAB])
+            })
+            .collect();
+        let labels = viterbi(&emissions);
+        assert_eq!(labels.len(), residues);
+        let mut position = 0u8;
+        for label in labels {
+            match label {
+                SKIP => {}
+                INSERTION => assert!(position >= 1),
+                id => {
+                    let number = (id - POSITIONS + 1) as u8;
+                    assert!(number > position, "the path descended to {number}");
+                    position = number;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_chain_call_reads_the_best_letter() {
+        let row = row(&[
+            (chain_id(Chain::IGL), 1.0),
+            (chain_id(Chain::IGH), 3.0),
+            (chain_id(Chain::TRB), 2.0),
+        ]);
+        assert_eq!(chain_call(&row, &[]), Chain::IGH);
+        // Restricted to the light chains, the heavy chain's lead is invisible.
+        assert_eq!(chain_call(&row, &[Chain::IGL, Chain::IGK]), Chain::IGL);
+        assert_eq!(chain_call(&row, &[Chain::IGK]), Chain::IGK);
+    }
+
+    #[test]
+    fn the_chain_call_of_a_pinned_list_is_always_one_of_it() {
+        // With a flat row — random weights, no signal — a single pinned chain is the
+        // call, which is the property the annotator's chain check relies on.
+        let row = vec![0.5f32; OUTPUT_VOCAB];
+        for chain in [
+            Chain::IGH,
+            Chain::IGK,
+            Chain::IGL,
+            Chain::TRA,
+            Chain::TRB,
+            Chain::TRG,
+            Chain::TRD,
+        ] {
+            assert_eq!(chain_call(&row, &[chain]), chain);
+        }
+    }
+
+    #[test]
+    fn the_species_call_reads_the_best_token_and_honors_the_pin() {
+        let row = row(&[
+            (Species::Human.id(), 1.0),
+            (Species::Mouse.id(), 3.0),
+            (Species::Unknown.id(), 2.0),
+        ]);
+        assert_eq!(species_call(&row, None), Species::Mouse);
+        assert_eq!(species_call(&row, Some(&[Species::Human])), Species::Human);
+        assert_eq!(
+            species_call(&row, Some(&[Species::Rat, Species::Mouse])),
+            Species::Mouse
+        );
+    }
+
+    #[test]
+    fn the_translation_moves_the_tcr_letters_into_the_tcr_vocabulary() {
+        let mut predicted = vec![chain_id(Chain::TRB), position(5), SKIP, INSERTION];
+        translate(&mut predicted, Chain::TRB);
+        assert_eq!(predicted, vec![134, position(5), SKIP, INSERTION]);
+
+        // The antibody letters already sit where the antibody vocabulary has them.
+        let mut predicted = vec![chain_id(Chain::IGH), position(5)];
+        translate(&mut predicted, Chain::IGH);
+        assert_eq!(predicted, vec![133, position(5)]);
+    }
+
+    #[test]
+    fn the_kind_follows_the_chain_call() {
+        assert_eq!(kind_of(Chain::IGH), ModelKind::AntibodyAccuracy);
+        assert_eq!(kind_of(Chain::IGL), ModelKind::AntibodyAccuracy);
+        assert_eq!(kind_of(Chain::TRB), ModelKind::TcrAccuracy);
+        assert_eq!(kind_of(Chain::TRD), ModelKind::TcrAccuracy);
+    }
+
+    #[test]
+    fn a_random_model_still_produces_a_numbering_or_a_reason() {
+        // The whole path over the random-init stub: whatever the weights say, the
+        // result is a numbering with a finite score or a failure with a reason.
+        let sequence = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGLNWVRQAPGQGLEWMG".repeat(2);
+        match align(&sequence, &NatOptions::default()) {
+            Ok(numbering) => {
+                assert!(numbering.inner.score.is_finite());
+                assert!(!numbering.inner.states.is_empty());
+                assert!(Species::from_id(numbering.species.id()).is_some());
+            }
+            Err(failure) => assert!(failure.score.is_finite()),
+        }
+    }
+
+    #[test]
+    fn a_pinned_chain_is_the_chain_a_surviving_numbering_carries() {
+        // Whatever the random weights call, a single allowed chain pins the result —
+        // when the labels survive the post-processing at all.
+        let sequence = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGLNWVRQAPGQGLEWMG".repeat(2);
+        for chain in [Chain::IGH, Chain::IGL] {
+            let options = NatOptions {
+                allowed_chains: vec![chain],
+                allowed_species: None,
+            };
+            if let Ok(numbering) = align(&sequence, &options) {
+                assert_eq!(numbering.inner.chain, chain);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sequence_past_the_limit_is_refused_before_the_model_runs() {
+        let sequence = "A".repeat(MAX_SEQUENCE_LENGTH + 1);
+        let failure = align(&sequence, &NatOptions::default()).expect_err("a long sequence");
+        assert_eq!(failure.score, 0.0);
+        assert!(failure.reason.contains(&MAX_SEQUENCE_LENGTH.to_string()));
+    }
+
+    #[test]
+    fn an_empty_sequence_is_refused_by_the_post_processing() {
+        let failure = align("", &NatOptions::default()).expect_err("an empty sequence");
+        assert_eq!(failure.reason, "Model predicted no position.");
+    }
+}

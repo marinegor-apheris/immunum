@@ -1,0 +1,19 @@
+{
+  "position_accuracy": 0.6399199282204435,
+  "chain_accuracy": 0.9426106526631658,
+  "species_accuracy": 0.613278319579895,
+  "full_agreement": 0.0,
+  "monotonic_violation_rate": 0.9969992498124531,
+  "train_loss": 1.1462695726909748,
+  "epochs": 30,
+  "seed": 0,
+  "parameter_count": 445972,
+  "train_sequences": 130628,
+  "validation_sequences": 2666,
+  "teacher_stems": [
+    "antibody_4_2_128_512",
+    "shark_4_2_128_512",
+    "tcr_4_2_128_512"
+  ],
+  "augmented": true
+}

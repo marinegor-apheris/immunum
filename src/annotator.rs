@@ -388,18 +388,42 @@ impl Annotator {
         // The `anarcii_*` methods keep the model's own rule on the score, which refuses a
         // sequence whatever the annotator's minimum is. The `burn_*` methods leave the score
         // to the minimum.
-        let kind = method
-            .model_kind()
-            .expect("every model method has a checkpoint");
-        let numbering = if method.uses_anarcii_rules() {
-            number(residues, kind)
+        // The single-pass `nat` model has its own checkpoint, and the chains this annotator
+        // was built with are infilled into its chain call: they become the only chain the
+        // model can call, so the model's chain identification complies with the annotator's
+        // by construction.
+        let numbering = if method == Method::Nat {
+            use crate::nat::NatOptions;
+            let numbered = crate::nat::align(
+                residues,
+                &NatOptions {
+                    allowed_chains: self.chains.clone(),
+                    allowed_species: None,
+                },
+            )
+            .map_err(|failure| SequenceError::ModelDeclined {
+                score: failure.score,
+                reason: failure.reason,
+            })?;
+            // The model also calls a species, from its tail slot; the annotator's result
+            // has no field for it yet, so the call stays on `NatNumbering` until one
+            // exists.
+            let _ = numbered.species;
+            numbered.inner
         } else {
-            align(residues, kind)
-        }
-        .map_err(|failure| SequenceError::ModelDeclined {
-            score: failure.score,
-            reason: failure.reason,
-        })?;
+            let kind = method
+                .model_kind()
+                .expect("every model method has a checkpoint");
+            if method.uses_anarcii_rules() {
+                number(residues, kind)
+            } else {
+                align(residues, kind)
+            }
+            .map_err(|failure| SequenceError::ModelDeclined {
+                score: failure.score,
+                reason: failure.reason,
+            })?
+        };
         if !self.chains.contains(&numbering.chain) {
             return Err(SequenceError::ChainMismatch {
                 chain: numbering.chain,
@@ -720,6 +744,14 @@ mod tests {
             (Chain::TRG, Method::BurnTcr),
             (Chain::TRD, Method::BurnTcrSpeed),
             (Chain::IGH, Method::BurnVnar),
+            // The single-pass model carries every chain in its one vocabulary.
+            (Chain::IGH, Method::Nat),
+            (Chain::IGK, Method::Nat),
+            (Chain::IGL, Method::Nat),
+            (Chain::TRA, Method::Nat),
+            (Chain::TRB, Method::Nat),
+            (Chain::TRG, Method::Nat),
+            (Chain::TRD, Method::Nat),
         ] {
             // Without the `anarcii` feature the same call is `MethodUnavailable` instead.
             assert!(
@@ -742,11 +774,40 @@ mod tests {
             (Chain::IGH, Method::BurnAntibody),
             (Chain::TRA, Method::BurnTcr),
             (Chain::IGH, Method::BurnVnar),
+            (Chain::IGH, Method::Nat),
         ] {
             assert!(matches!(
                 Annotator::with_method(&[chain], Scheme::IMGT, None, method),
                 Err(Error::MethodUnavailable { .. })
             ));
+        }
+    }
+
+    // The single-pass model over its random-init checkpoint: whatever the weights
+    // score, the annotator's wiring runs — the chains the annotator was built with are
+    // infilled into the chain call, so a numbering that comes back carries one of
+    // them, and a refusal is a clean error record.
+    #[cfg(feature = "anarcii")]
+    #[test]
+    fn the_nat_method_numbers_through_the_annotator_or_refuses_cleanly() {
+        let annotator =
+            Annotator::with_method(&[Chain::IGH, Chain::IGK], Scheme::IMGT, Some(0.0), Method::Nat)
+                .unwrap();
+        let sequence = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGLNWVRQAPGQGLEWMGWINT
+            YTNPNYAQGFTGRFVFSLDTSVRTAYLQMYLCLADDSVKTGTGGTQ".replace(['\n', ' '], "");
+        match annotator.number(&sequence) {
+            Ok(result) => {
+                assert!(
+                    result.chain == Chain::IGH || result.chain == Chain::IGK,
+                    "the infilled chain call is one of the annotator's"
+                );
+            }
+            Err(error) => match error {
+                SequenceError::ModelDeclined { .. }
+                | SequenceError::LowConfidence { .. }
+                | SequenceError::DomainTooShort { .. } => {}
+                other => panic!("unexpected error: {other:?}"),
+            },
         }
     }
 

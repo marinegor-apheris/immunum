@@ -75,13 +75,13 @@ pub(crate) fn device() -> Device {
 }
 
 /// Every tensor of the checkpoint by name, its values in PyTorch's layout.
-struct Tensors {
+pub(crate) struct Tensors {
     by_name: HashMap<String, (Vec<f32>, Vec<usize>)>,
 }
 
 impl Tensors {
     /// Reads the manifest and slices the data blob in its order.
-    fn read(manifest: &[u8], data: &[u8], parameter_count: usize) -> Self {
+    pub(crate) fn read(manifest: &[u8], data: &[u8], parameter_count: usize) -> Self {
         let manifest: serde_json::Value =
             serde_json::from_slice(manifest).expect("the weight manifest is not JSON");
         let entries = manifest["tensors"]
@@ -139,7 +139,7 @@ impl Tensors {
     }
 
     /// The values of one tensor, checked against the expected shape.
-    fn values(&self, name: &str, expected: &[usize]) -> Vec<f32> {
+    pub(crate) fn values(&self, name: &str, expected: &[usize]) -> Vec<f32> {
         let (values, shape) = self
             .by_name
             .get(name)
@@ -153,7 +153,7 @@ impl Tensors {
 
     /// A 2-D weight in Burn's `[in, out]` layout, transposed from the checkpoint's
     /// `[out, in]`: Burn's `[i, j]` is the checkpoint's `[j, i]`.
-    fn weight(&self, name: &str, expected: [usize; 2], device: &Device) -> Param<Tensor<2>> {
+    pub(crate) fn weight(&self, name: &str, expected: [usize; 2], device: &Device) -> Param<Tensor<2>> {
         let [in_, out] = expected;
         let values = self.values(name, &[out, in_]);
         let values: &[f32] = &values;
@@ -164,14 +164,14 @@ impl Tensors {
     }
 
     /// A 1-D bias, which needs no transposition.
-    fn bias(&self, name: &str, expected: usize, device: &Device) -> Param<Tensor<1>> {
+    pub(crate) fn bias(&self, name: &str, expected: usize, device: &Device) -> Param<Tensor<1>> {
         let values = self.values(name, &[expected]);
         Param::from_data(TensorData::new(values, [expected]), device)
     }
 
     /// A linear layer: the weight transposed, the bias as it is. `expected` is Burn's
     /// `[in, out]`, which the checkpoint holds as `[out, in]`.
-    fn linear(&self, prefix: &str, expected: [usize; 2], device: &Device) -> Linear {
+    pub(crate) fn linear(&self, prefix: &str, expected: [usize; 2], device: &Device) -> Linear {
         Linear {
             weight: self.weight(&format!("{prefix}.weight"), expected, device),
             bias: Some(self.bias(&format!("{prefix}.bias"), expected[1], device)),
@@ -180,7 +180,7 @@ impl Tensors {
 
     /// A layer norm, whose epsilon Burn holds privately: the norm is built from its config
     /// and only the gamma and beta are replaced.
-    fn layer_norm(&self, prefix: &str, device: &Device) -> LayerNorm {
+    pub(crate) fn layer_norm(&self, prefix: &str, device: &Device) -> LayerNorm {
         let mut norm = LayerNormConfig::new(HIDDEN).init(device);
         norm.gamma = self.bias(&format!("{prefix}.weight"), HIDDEN, device);
         norm.beta = Some(self.bias(&format!("{prefix}.bias"), HIDDEN, device));
@@ -188,7 +188,7 @@ impl Tensors {
     }
 
     /// An embedding, whose weight needs no transposition.
-    fn embedding(&self, name: &str, n_embedding: usize, device: &Device) -> Embedding {
+    pub(crate) fn embedding(&self, name: &str, n_embedding: usize, device: &Device) -> Embedding {
         Embedding {
             weight: Param::from_data(
                 TensorData::new(
@@ -203,7 +203,7 @@ impl Tensors {
     /// An attention block: the packed query, key and value projections split into three
     /// linears, then the output projection. `prefix` is the reference module's path, which
     /// holds the projections under `multihead_attn`.
-    fn attention(&self, prefix: &str, device: &Device) -> MultiheadAttention {
+    pub(crate) fn attention(&self, prefix: &str, device: &Device) -> MultiheadAttention {
         let packed = self.values(
             &format!("{prefix}.multihead_attn.in_proj_weight"),
             &[3 * HIDDEN, HIDDEN],
@@ -239,7 +239,7 @@ impl Tensors {
     }
 
     /// The two feed-forward linears.
-    fn feedforward(&self, prefix: &str, device: &Device) -> PositionwiseFeedforward {
+    pub(crate) fn feedforward(&self, prefix: &str, device: &Device) -> PositionwiseFeedforward {
         PositionwiseFeedforward {
             fc_1: self.linear(&format!("{prefix}.fc_1"), [HIDDEN, FF], device),
             fc_2: self.linear(&format!("{prefix}.fc_2"), [FF, HIDDEN], device),
@@ -247,7 +247,7 @@ impl Tensors {
     }
 
     /// One encoder layer.
-    fn encoder_layer(&self, index: usize, device: &Device) -> EncoderLayer {
+    pub(crate) fn encoder_layer(&self, index: usize, device: &Device) -> EncoderLayer {
         let prefix = format!("encoder.layers.{index}");
         EncoderLayer {
             self_attention: self.attention(&format!("{prefix}.self_attention"), device),

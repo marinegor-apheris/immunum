@@ -435,11 +435,11 @@ fn build(
 }
 
 /// The positions an insertion run is numbered from: the third residue of each CDR.
-const CDR_INSERTION_STARTS: [u8; 3] = [32, 60, 111];
+pub(crate) const CDR_INSERTION_STARTS: [u8; 3] = [32, 60, 111];
 
 /// The position ranges of the CDRs, where insertions are numbered inward between the two
 /// positions around the run.
-const CDR_RANGES: [(u8, u8); 3] = [(27, 38), (56, 65), (105, 117)];
+pub(crate) const CDR_RANGES: [(u8, u8); 3] = [(27, 38), (56, 65), (105, 117)];
 
 /// The letter of an insertion label. The reference's alphabet is `A` to `Z` then `AA` to
 /// `ZZ`, whose first letter is this for every index. A label past `Z` needs an insertion

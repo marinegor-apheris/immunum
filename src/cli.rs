@@ -44,7 +44,7 @@ struct AnnotateArgs {
     /// Chain filter: h,k,l,a,b,g,d or groups: ig, tcr, all
     #[arg(short, long, default_value = "ig")]
     chain: String,
-    /// Numbering method: alignment, anarcii_<family> or burn_<family> (antibody, antibody_speed, tcr, tcr_speed, vnar; the model methods need a build with the `anarcii` feature)
+    /// Numbering method: alignment, anarcii_<family>, burn_<family> or nat (antibody, antibody_speed, tcr, tcr_speed, vnar, nat; the model methods need a build with the `anarcii` feature)
     #[arg(short, long, default_value = "alignment")]
     method: String,
     /// Output format: tsv, json, jsonl

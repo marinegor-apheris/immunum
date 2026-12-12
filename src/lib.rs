@@ -107,6 +107,11 @@ pub use validation::{load_validation_csv, validate_entry, ValidationEntry, Valid
 #[cfg(feature = "anarcii")]
 pub(crate) mod anarcii;
 
+/// The single-pass numbering model (`anarcii` feature): the NAT redesign of the
+/// ANARCII backend, one encoder pass and a monotonic read-off per sequence
+#[cfg(feature = "anarcii")]
+pub(crate) mod nat;
+
 #[cfg(any(feature = "python", feature = "polars"))]
 mod python;
 

@@ -1,0 +1,107 @@
+//! The single-pass network: the ANARCII encoder with a linear head.
+//!
+//! The encoder is [`Encoder`](crate::anarcii::model::Encoder), the very module the
+//! sequence-to-sequence port runs, so a NAT checkpoint and an ANARCII checkpoint share
+//! everything but the head and the two extra slot rows of the embedding table. The decoder
+//! of the original model is gone: where it wrote one token per step and so spent about a
+//! hundred and thirty sequential small matmuls per sequence, the head scores every output
+//! label at every position in one pass, and [`decode`](super::decode) reads the numbering
+//! off the score table.
+//!
+//! The input carries two extra tokens after the sequence's `<EOS>`: the chain slot and the
+//! species slot. The encoder is bidirectional, so each slot reads the whole sequence, and
+//! the head row at a slot carries that slot's call the way a `<CLS>` token carries a
+//! classification. The slots are learned embeddings with no information of their own; what
+//! they call comes from the sequence, unless the caller restricts a slot through
+//! [`NatOptions`](super::NatOptions), which masks the call down to what the caller already
+//! knows.
+
+use burn::module::Module;
+use burn::nn::Linear;
+use burn::tensor::kind::Int;
+use burn::tensor::{Device, Tensor, TensorData};
+
+use crate::anarcii::model::Encoder;
+
+
+/// The encoder and the head. There is no decoder.
+#[derive(Module, Debug)]
+pub struct NatModel {
+    /// The encoder, as the sequence-to-sequence port runs it.
+    pub(crate) encoder: Encoder,
+    /// The output projection, from the hidden size to the unified label set.
+    pub(crate) fc_out: Linear,
+}
+
+impl NatModel {
+    /// The logits of every label at every input position, `[batch, length, OUTPUT_VOCAB]`.
+    /// `src` holds whole sequences of one length, the input ids with their chain and
+    /// species slots.
+    pub(crate) fn forward(&self, src: Tensor<2, Int>) -> Tensor<3> {
+        self.fc_out.forward(self.encoder.forward(src))
+    }
+
+    /// The logits of one sequence as host values, row-major over the input's positions:
+    /// `[length * OUTPUT_VOCAB]` floats, the row of position `p` at `p * OUTPUT_VOCAB`.
+    /// Everything downstream of this is plain Rust, so the Viterbi head stays free of any
+    /// backend.
+    ///
+    /// `input` is the ids of one sequence with its slots: `[<SOS>, residues, <EOS>, chain
+    /// slot, species slot]`, at most 204 of them, which is inside the positional table's
+    /// 210 rows.
+    pub(crate) fn logits(&self, input: &[u16], device: &Device) -> Vec<f32> {
+        let ids: Vec<i64> = input.iter().map(|&id| i64::from(id)).collect();
+        let src = Tensor::<2, Int>::from_ints(TensorData::new(ids, [1, input.len()]), device);
+        let logits = self.forward(src);
+        logits
+            .to_data()
+            .try_to_vec()
+            .expect("the logits of the loaded weights are float32")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anarcii::model::MAX_LENGTH;
+    use crate::nat::weights::{self, device};
+    use crate::nat::{CHAIN_SLOT, EOS, INPUT_VOCAB, OUTPUT_VOCAB, SOS, SPECIES_SLOT};
+
+    #[test]
+    fn the_head_scores_every_label_at_every_position() {
+        let device = device();
+        let model = weights::load(&device);
+        // Two residues and their bookends and slots.
+        let input = [SOS, 4, 5, EOS, CHAIN_SLOT, SPECIES_SLOT];
+        let logits = model.logits(&input, &device);
+
+        assert_eq!(logits.len(), input.len() * OUTPUT_VOCAB);
+        // The head of the random-init stub scores finite values everywhere.
+        assert!(logits.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn a_sequence_fills_the_positional_table_but_never_passes_it() {
+        // 200 residues, the most the backend accepts, plus the bookends and slots: 204
+        // rows, inside the 210 the positional embedding holds.
+        let input: Vec<u16> = [SOS]
+            .into_iter()
+            .chain(std::iter::repeat_n(4, 200))
+            .chain([EOS, CHAIN_SLOT, SPECIES_SLOT])
+            .collect();
+        assert_eq!(input.len(), 204);
+        assert!(input.len() <= MAX_LENGTH);
+
+        let device = device();
+        let model = weights::load(&device);
+        let logits = model.logits(&input, &device);
+        assert_eq!(logits.len(), input.len() * OUTPUT_VOCAB);
+    }
+
+    #[test]
+    fn the_input_vocabulary_fits_the_checkpoint_embedding() {
+        // The loader asserts the manifest against the module; this pins the row counts.
+        assert_eq!(INPUT_VOCAB, 27);
+        assert_eq!(OUTPUT_VOCAB, 148);
+    }
+}
