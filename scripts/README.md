@@ -38,7 +38,8 @@ uv run --no-project scripts/train_nat.py --epochs 1 --max-sequences 256 \
 uv run --no-project scripts/train_nat.py
 ```
 
-Flags: `--data` (corpus parquet or directory, default `<repo>/data`),
+Flags: `--data` (corpus parquet, HF cache directory from `sample_hf_corpus.py`, or a
+directory holding either, default `<repo>/data`),
 `--max-sequences` (stratified subsample, default 20000, 0 = all), `--no-augment`
 (debugging), `--label-cache` (parquet cache of the teacher labels, guarded by a header
 row storing the teacher stems and the row count), `--epochs` (2), `--batch-size`
@@ -73,16 +74,28 @@ Rust side.
 ## Training on Modal
 
 `train_nat_modal.py` runs the same training on a Modal T4 (the cheapest GPU that
-fits, `cpu=4`, a `python:3.12-slim-bookworm` image with only torch/polars/numpy
-installed). One Modal volume, `nat-data`, holds everything: the corpus under
-`/data/`, the label cache beside it, and one directory per run under `/runs/`.
+fits, `cpu=4`, a `python:3.12-slim-bookworm` image with torch/polars/numpy plus
+duckdb/huggingface_hub for the sampler). One Modal volume, `nat-data`, holds
+everything: the seed corpus and label cache under `/data/`, the sampled corpus
+cache under `/data/cache/`, and one directory per run under `/runs/`.
+
+The corpus cache is one parquet per (chain, species) cell — the same
+sequence/chain/species scheme as `data/antigen_receptors_sample.parquet` — written
+by `scripts/sample_hf_corpus.py` on the FIRST run: it samples every cell from
+HuggingFace (`ConvergeBio/oas-unpaired`, read remotely shard by shard, revision
+pinned in `cache/manifest.json`; cells with no HF source come from the seed
+parquet). Later runs find the manifest and train from the cache alone, no
+HuggingFace access. So a plain run is also the caching run:
 
 ```bash
-# one-time: create the volume and upload the corpus
+# one-time: create the volume and upload the seed corpus
 uvx modal volume create nat-data
 uvx modal volume put nat-data data/antigen_receptors_sample.parquet /data/antigen_receptors_sample.parquet
 
-# a run (add --max-sequences 0 for the whole corpus)
+# the first run: caches the HF corpus, then trains (add --max-sequences 0 for the whole cache)
+uvx modal run scripts/train_nat_modal.py --epochs 1 --max-sequences 200000 --per-cell 50000
+
+# everyday runs: cache hit, no HuggingFace
 uvx modal run scripts/train_nat_modal.py --epochs 30
 
 # fetch a run's checkpoint out of the volume

@@ -50,8 +50,10 @@ The validation split is a seeded random 2% of the corpus, so near-duplicate sequ
 can straddle it; a cluster-aware split is future work.
 
 Flags:
-    --data PATH        corpus parquet, or a directory holding
-                       antigen_receptors_sample.parquet (default <repo>/data)
+    --data PATH        corpus parquet; a cache directory of per-(chain, species)
+                       parquets written by scripts/sample_hf_corpus.py (its
+                       manifest.json marks it); or a directory holding either
+                       (default <repo>/data)
     --max-sequences N  stratified subsample size, 0 for the whole corpus (default 20000)
     --no-augment       skip the flank and truncation augmentation, for debugging
     --label-cache PATH parquet cache of the teacher labels, guarded by a header row
@@ -639,6 +641,23 @@ def label_corpus(rows: list[Row], cache_path: Path | None) -> list[Row]:
 # ### The corpus
 
 
+def corpus_files(data: Path) -> list[Path]:
+    """The corpus parquet(s) behind --data: one file, a cache of per-(chain, species)
+    parquets (its manifest.json marks it complete), or a directory holding either."""
+    if data.is_file():
+        return [data]
+    for candidate in (data / "cache", data):
+        if (candidate / "manifest.json").is_file():
+            files = sorted(candidate.glob("*/*.parquet"))
+            if files:
+                return files
+    path = data / CORPUS_FILE
+    if path.is_file():
+        return [path]
+    fail(f"no corpus at {data} (looked for a parquet file, a cache directory with "
+         f"manifest.json, or {CORPUS_FILE})")
+
+
 def load_corpus(data: Path) -> list[Row]:
     """The corpus, cleaned: upper cased, non-standard bytes as X, deduped, sorted.
 
@@ -646,13 +665,11 @@ def load_corpus(data: Path) -> list[Row]:
     is not one of the 20 standard residues becomes X, which keeps the sequences and
     their future labels aligned.
     """
-    path = data / CORPUS_FILE if data.is_dir() else data
-    if not path.is_file():
-        fail(f"no corpus at {path}")
-    frame = pl.read_parquet(path)
+    paths = corpus_files(data)
+    frame = pl.read_parquet(paths)
     missing = {"sequence", "chain", "species"} - set(frame.columns)
     if missing:
-        fail(f"{path} lacks the columns {sorted(missing)}")
+        fail(f"{paths} lack the columns {sorted(missing)}")
     before = frame.height
     cleaned = (
         frame.select("sequence", "chain", "species")
@@ -1139,7 +1156,8 @@ def export(model: NativeModel, out_dir: Path, metrics: dict, args: argparse.Name
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n\n")[0])
-    parser.add_argument("--data", type=Path, default=REPO_ROOT / "data", help="corpus parquet or directory")
+    parser.add_argument("--data", type=Path, default=REPO_ROOT / "data",
+                        help="corpus parquet, HF cache directory, or directory holding either")
     parser.add_argument("--max-sequences", type=int, default=20000, help="stratified subsample size, 0 = all")
     parser.add_argument("--no-augment", action="store_true", help="skip augmentation, for debugging")
     parser.add_argument("--label-cache", type=Path, default=None, help="parquet cache of the teacher labels")
