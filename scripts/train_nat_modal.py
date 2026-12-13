@@ -85,6 +85,8 @@ def train(
     truncation_3p_rate: float = 0.15,
     extra_flank_rate: float = 0.3,
     per_cell: int = 50000,
+    init: str = "",
+    checkpoint_every: int = 0,
 ) -> str:
     """One training run of scripts/train_nat.py, checkpointing into the volume.
 
@@ -125,6 +127,10 @@ def train(
         ("--extra-flank-rate", extra_flank_rate),
     ):
         command += [flag, str(value)]
+    if init:
+        command += ["--init", init]
+    if checkpoint_every:
+        command += ["--checkpoint-every", str(checkpoint_every)]
     # Streamed, not captured: a run's loss curve should be readable while it trains.
     # The last lines still come back with a failure, since the stream above the
     # raise is what the function log keeps.
@@ -145,6 +151,8 @@ def main(
     truncation_3p_rate: float = 0.15,
     extra_flank_rate: float = 0.3,
     per_cell: int = 50000,
+    init: str = "",
+    checkpoint_every: int = 0,
     wait_call: str = "",
 ) -> None:
     """Spawn a training run server-side, or wait for one already running.
@@ -162,7 +170,7 @@ def main(
     call = train.spawn(
         run_id, epochs, max_sequences, batch_size, seed, True,
         insertion_weight, flank_skip_weight, internal_skip_weight, max_flank, truncation_3p_rate,
-        extra_flank_rate, per_cell,
+        extra_flank_rate, per_cell, init, checkpoint_every,
     )
     print(
         f"spawned run {run_id} as call {call.object_id}; its results land in the volume "

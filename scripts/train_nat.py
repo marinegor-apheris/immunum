@@ -1075,13 +1075,21 @@ def train_model(
             f"{metrics['full_agreement']:.3f}  {metrics['skip_break_rate']:.3f}  "
             f"{metrics['insertion_recall']:.3f}      {metrics['span_end_match']:.3f}"
         )
+        if args.checkpoint_every and epoch % args.checkpoint_every == 0:
+            export(model, args.out_dir / f"epoch-{epoch:02d}", metrics, args, epoch=epoch)
     return final
 
 
 # ### The export
 
 
-def export(model: NativeModel, out_dir: Path, metrics: dict, args: argparse.Namespace) -> None:
+def export(
+    model: NativeModel,
+    out_dir: Path,
+    metrics: dict,
+    args: argparse.Namespace,
+    epoch: int | None = None,
+) -> None:
     """Write the NAT checkpoint in the blob format the Rust side embeds, then verify it.
 
     The blob order is the state dict's, which the module declares to match the stub
@@ -1134,7 +1142,7 @@ def export(model: NativeModel, out_dir: Path, metrics: dict, args: argparse.Name
                 "lr_encoder": args.lr_encoder,
                 "lr_head": args.lr_head,
             },
-            "epoch": args.epochs,
+            "epoch": epoch if epoch is not None else args.epochs,
             "metrics": metrics,
         },
         out_dir / f"{NAT_STEM}.pt",
@@ -1227,6 +1235,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--init",
+        type=Path,
+        default=None,
+        metavar="PT",
+        help="a torch checkpoint from a previous run (its nat_*.pt) to warm-start the "
+        "weights from, instead of the seeded random init",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=0,
+        metavar="N",
+        help="export an intermediate checkpoint into out-dir/epoch-XX every N epochs "
+        "(0 = only the final export at the end of training)",
+    )
+    parser.add_argument(
         "--device",
         default="auto",
         help="cpu, cuda, or auto (cuda when a GPU is present). Both the teachers' "
@@ -1285,6 +1309,10 @@ def main() -> None:
     rows = subsample(rows, args.max_sequences, rng)
     # The NAT's init is drawn before any teacher loads, so it depends on the seed only.
     model = NativeModel().to(DEVICE)
+    if args.init is not None:
+        checkpoint = torch.load(args.init, map_location=DEVICE, weights_only=False)
+        model.load_state_dict(checkpoint["state_dict"])
+        print(f"warm-started the weights from {args.init}")
     print(f"device: {DEVICE}")
     self_check_teachers()
     rows = label_corpus(rows, args.label_cache)

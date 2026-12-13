@@ -43,7 +43,10 @@ directory holding either, default `<repo>/data`),
 `--max-sequences` (stratified subsample, default 20000, 0 = all), `--no-augment`
 (debugging), `--label-cache` (parquet cache of the teacher labels, guarded by a header
 row storing the teacher stems and the row count), `--epochs` (2), `--batch-size`
-(256), `--lr-encoder` (3e-4), `--lr-head` (1e-3), `--seed` (0), `--out-dir` (default
+(256), `--lr-encoder` (3e-4), `--lr-head` (1e-3), `--seed` (0), `--init` (a previous
+run's `nat_*.pt` to warm-start the weights from), `--checkpoint-every` (export an
+intermediate checkpoint into `out-dir/epoch-XX` every N epochs, 0 = final only),
+`--out-dir` (default
 `resources/nat`), `--dump-val` (write the validation split with its teacher labels as
 JSONL and stop, the input of `examples/nat_agreement.rs`; pass the same seed,
 subsample and label-cache flags as the training run whose validation set is wanted).
@@ -97,6 +100,10 @@ uvx modal run scripts/train_nat_modal.py --epochs 1 --max-sequences 200000 --per
 
 # everyday runs: cache hit, no HuggingFace
 uvx modal run scripts/train_nat_modal.py --epochs 30
+
+# warm-start from a previous run's checkpoint, saving one every epoch
+uvx modal run scripts/train_nat_modal.py --epochs 30 --checkpoint-every 1 \
+    --init /vol/runs/<id>/nat_4_2_128_512.pt
 
 # fetch a run's checkpoint out of the volume
 uvx modal volume get nat-data /runs/<id> ./nat-<id>
