@@ -43,7 +43,6 @@ import json
 import os
 import random
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -231,10 +230,17 @@ def sample_config(
     species_keys = {key for key in SPECIES_MAP if SPECIES_MAP[key] in {s for _, s in cells}}
     print(f"  {config}: {total} shards in {len(groups)} studies, cells {[f'{c}/{s}' for c, s in cells]}", flush=True)
     by_species = study_species(connection, groups)
+    cell_species = {s for _, s in cells}
     wanted_studies = [study for study, species in by_species.items() if species & set(species_keys)]
     # Scarce species live in few shards: read their studies first so every cell's
     # cap can fill and the scan early-stops before the huge human/mouse studies.
-    wanted_studies.sort(key=lambda study: len(groups[study]))
+    scarce = {"rabbit", "rat", "rhesus", "camel"}
+    wanted_studies.sort(
+        key=lambda study: (
+            0 if {SPECIES_MAP.get(s, s) for s in by_species[study]} & scarce else 1,
+            len(groups[study]),
+        )
+    )
     wanted: list[tuple[str, str]] = []
     for study in wanted_studies:
         shards = list(groups[study])
@@ -245,55 +251,36 @@ def sample_config(
     buffers: dict[tuple[str, str], list[pl.DataFrame]] = {cell: [] for cell in cells}
     counts = {cell: 0 for cell in cells}
     caps = {cell: per_cell * OVERSAMPLE for cell in cells}
-    # Download whole shards (fast CDN/xet) and read them locally; remote duckdb
-    # reads of many shards are latency- and throttle-bound.
-    from concurrent.futures import ThreadPoolExecutor
-
-    from huggingface_hub import hf_hub_download
-
-    # A fixed dir (not mkdtemp): hf_hub_download skips files already present, so a
-    # restarted run resumes instead of re-downloading.
-    download_dir = Path(tempfile.gettempdir()) / f"hf-shards-{dataset.split('/')[-1]}-{sha[:12]}-{config}"
-
-    def fetch(name: str) -> str:
-        return retry(
-            lambda: hf_hub_download(dataset, name, repo_type="dataset", revision=sha, local_dir=download_dir),
-            f"download {name}",
-        )
-
+    # Remote reads with column projection: only the three needed columns of each
+    # shard cross the network (a full shard is ~400MB, the projection ~10%).
+    connection.execute("SET threads=4")
+    species_in = ", ".join(f"'{key}'" for key in sorted(species_keys))
+    chain_filter = "" if config == "heavy" else " AND (v_call LIKE 'IGK%' OR v_call LIKE 'IGL%')"
     batch = 25
+    max_shards = 8 * batch  # scarce-first ordering fills the rare cells early; cells still short get seed rows
     for start in range(0, len(wanted), batch):
-        if all(counts[cell] >= caps[cell] for cell in cells):
+        if all(counts[cell] >= caps[cell] for cell in cells) or start >= max_shards:
             break
         time.sleep(1)  # stay under HuggingFace's anonymous rate limit between batches
-        names = [name for name, _ in wanted[start : start + batch]]
-        paths = list(ThreadPoolExecutor(8).map(fetch, names))
-        # Read shard by shard: some shards store meta_Species as Categorical, and a
-        # multi-file read fails on the schema mismatch, so cast per file.
-        frames = [
-            pl.read_parquet(path, columns=["sequence_alignment_aa", "v_call", "meta_Species"]).with_columns(
-                pl.col("sequence_alignment_aa").cast(pl.String),
-                pl.col("v_call").cast(pl.String),
-                pl.col("meta_Species").cast(pl.String),
-            )
-            for path in paths
-        ]
-        frame = pl.concat(frames)
-        frame = frame.with_columns(
-            pl.col("sequence_alignment_aa").str.replace_all(".", "", literal=True).alias("sequence"),
-            pl.col("meta_Species").str.to_lowercase().replace(SPECIES_MAP).alias("species"),
-            pl.when(pl.col("v_call").str.starts_with("IGK"))
-            .then(pl.lit("igk"))
-            .when(pl.col("v_call").str.starts_with("IGL"))
-            .then(pl.lit("igl"))
-            .otherwise(pl.lit("igh"))
-            .alias("chain"),
-        ).filter(
-            pl.col("species").is_in(list(set(SPECIES_MAP.values()) & {s for _, s in cells}))
-            & pl.col("sequence").str.len_bytes().is_between(1, MAX_RESIDUES + 20)
-            & ((pl.col("chain") == "igh") if config == "heavy" else (pl.col("chain").is_in(["igk", "igl"])))
+        listing = ", ".join(f"'{url}'" for _, url in wanted[start : start + batch])
+        sql = (
+            f"SELECT replace(sequence_alignment_aa, '.', '') AS sequence, v_call, "
+            f"lower(meta_Species) AS species_raw "
+            f"FROM read_parquet([{listing}]) "
+            f"WHERE lower(meta_Species) IN ({species_in}){chain_filter} "
+            f"AND length(sequence_alignment_aa) <= {MAX_RESIDUES + 20}"
         )
+        frame = query(connection, sql, f"{config} shards {start}-{start + batch}")
         if not frame.is_empty():
+            frame = frame.with_columns(
+                pl.col("species_raw").replace(SPECIES_MAP).alias("species"),
+                pl.when(pl.col("v_call").str.starts_with("IGK"))
+                .then(pl.lit("igk"))
+                .when(pl.col("v_call").str.starts_with("IGL"))
+                .then(pl.lit("igl"))
+                .otherwise(pl.lit("igh"))
+                .alias("chain"),
+            ).drop("species_raw", "v_call")
             for cell in cells:
                 chain, species = cell
                 part = frame.filter((pl.col("chain") == chain) & (pl.col("species") == species))
