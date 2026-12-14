@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11,<3.14"
-# dependencies = ["torch>=2.6", "polars>=1.30", "numpy>=1.26"]
+# dependencies = ["torch>=2.6", "polars>=1.30", "numpy>=1.26", "pyarrow>=15"]
 #
 # [tool.uv.sources]
 # torch = { index = "pytorch-cpu" }
@@ -90,9 +90,11 @@ Flags:
 """
 
 import argparse
+import itertools
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -100,6 +102,7 @@ from typing import NamedTuple
 
 import numpy as np
 import polars as pl
+import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -201,6 +204,8 @@ class Row(NamedTuple):
     chain: str
     species: str
     labels: list[int] | None
+    # The row's loss weight, 1 unless --teacher-parquet balances the groups.
+    weight: float = 1.0
 
 
 def residue_id(letter: str) -> int:
@@ -766,6 +771,170 @@ def split(rows: list[Row], rng: np.random.Generator) -> tuple[list[Row], list[Ro
     return training, validation
 
 
+# ### The pre-computed teacher numberings (--teacher-parquet)
+
+TEACHER_SPECIES = {"alpaca": "camel"}  # the species slot has no id for alpaca: the camelids share one
+NON_RESIDUE = re.compile("[^ACDEFGHIKLMNPQRSTVWXY]")
+TEACHER_ROW_GROUP_COLUMNS = ["chain", "species", "ok", "label_chain_match", "sequence"]
+
+
+def teacher_row_labels(sequence: str, positions: str, start: int, end: int) -> list[int] | None:
+    """The NAT labels of one pre-computed numbering, or None when it does not align.
+
+    `positions` holds one IMGT token per residue: a number, a number with an insertion
+    letter, or `.` for a residue the teacher left unnumbered. The tokens start at the
+    residue `start` (and end at `end`, inclusive), or, in the rows whose tokens cover the
+    whole sequence, at residue 0. Insertion letters become the insertion token, `.` and
+    everything outside the tokens become SKIP.
+    """
+    tokens = positions.split()
+    length = len(sequence)
+    if len(tokens) == length:
+        offset = 0
+    elif len(tokens) == end - start + 1 and end < length:
+        offset = start
+    else:
+        return None
+    labels = [SKIP] * length
+    for index, token in enumerate(tokens, start=offset):
+        if token == ".":
+            continue
+        if token.isdigit():
+            position = int(token)
+            if not 1 <= position <= POSITION_MAX - 3:
+                return None
+            labels[index] = position + 3
+        elif token[:-1].isdigit() and token[-1].isalpha():
+            labels[index] = INSERTION
+        else:
+            return None
+    if not any(POSITION_MIN <= token <= POSITION_MAX for token in labels):
+        return None
+    return labels
+
+
+class TeacherCorpus:
+    """The pre-computed teacher numberings, read by row group so memory stays flat.
+
+    Only rows the teacher numbered (`ok`) with a chain call that matches the corpus
+    chain, and at most MAX_RESIDUES long, are eligible. The index is the row's place in
+    the file; groups are (chain, species) pairs.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.file = pq.ParquetFile(path)
+        groups, indices = [], []
+        offset = 0
+        for group in range(self.file.num_row_groups):
+            frame = pl.from_arrow(self.file.read_row_group(group, columns=TEACHER_ROW_GROUP_COLUMNS))
+            keep = frame.select(
+                (
+                    pl.col("ok")
+                    & pl.col("label_chain_match")
+                    & pl.col("sequence").str.len_bytes().is_between(1, MAX_RESIDUES, closed="both")
+                ).fill_null(False)
+            ).to_series().to_numpy()
+            names = (frame["chain"] + "|" + frame["species"]).to_numpy()
+            groups.append(names[keep])
+            indices.append(np.flatnonzero(keep) + offset)
+            offset += frame.height
+        self.rows = offset
+        names = np.concatenate(groups)
+        self.indices = np.concatenate(indices)
+        self.group_names, self.group_of = np.unique(names, return_inverse=True)
+        print(f"teacher corpus: {len(self.indices)} of {self.rows} rows eligible, {len(self.group_names)} chain|species groups")
+
+    def pools(self, validation_cap: int, rng: np.random.Generator):
+        """Per group: (training pool, validation rows), indices into the file. A group
+        holds out 5% of its rows for validation, at most `validation_cap`."""
+        training, validation = {}, {}
+        for group in range(len(self.group_names)):
+            members = self.indices[self.group_of == group]
+            members = members[rng.permutation(len(members))]
+            held = min(validation_cap, len(members) // 20)
+            validation[group], training[group] = members[:held], members[held:]
+        return training, validation
+
+    def read(self, wanted: np.ndarray) -> tuple[list[Row], list[int]]:
+        """The labeled rows at the file indices `wanted`, in file order, and the group
+        of each."""
+        wanted = np.sort(wanted)
+        group_index = {name: g for g, name in enumerate(self.group_names)}
+        rows: list[Row] = []
+        row_groups: list[int] = []
+        dropped = 0
+        offset = 0
+        for group in range(self.file.num_row_groups):
+            count = self.file.metadata.row_group(group).num_rows
+            low, high = np.searchsorted(wanted, [offset, offset + count])
+            if high > low:
+                frame = pl.from_arrow(
+                    self.file.read_row_group(
+                        group, columns=["sequence", "chain", "species", "positions", "query_start", "query_end"]
+                    )
+                )[wanted[low:high] - offset]
+                for sequence, chain, species, positions, start, end in frame.iter_rows():
+                    labels = teacher_row_labels(sequence, positions, start, end)
+                    if labels is None:
+                        dropped += 1
+                        continue
+                    # As load_corpus cleans: upper case, anything outside the alphabet is X.
+                    sequence = NON_RESIDUE.sub("X", sequence.upper())
+                    rows.append(Row(sequence, chain, TEACHER_SPECIES.get(species, species), labels))
+                    row_groups.append(group_index[f"{chain}|{species}"])
+            offset += count
+        if dropped:
+            print(f"  {dropped} of {len(wanted)} rows did not align their tokens with the sequence and were dropped")
+        return rows, row_groups
+
+
+def draw_epoch(
+    pools: dict[int, np.ndarray], total: int, floor: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """One epoch's file indices and their groups: `total` rows drawn without replacement,
+    in proportion to the groups' sizes, except that every group gets at least `floor`
+    (all of it, when it holds fewer). The rest of the groups share what remains."""
+    sizes = {group: len(pool) for group, pool in pools.items()}
+    quotas: dict[int, int] = {}
+    free = dict(sizes)
+    while True:
+        budget = total - sum(quotas.values())
+        shares = largest_remainder({str(g): n for g, n in free.items()}, budget)
+        low = [g for g in free if shares[str(g)] < min(floor, sizes[g])]
+        if not low:
+            quotas.update({g: shares[str(g)] for g in free})
+            break
+        for g in low:
+            quotas[g] = min(floor, sizes[g])
+            del free[g]
+    picked, groups = [], []
+    for group, quota in sorted(quotas.items()):
+        picked.append(rng.choice(pools[group], size=quota, replace=False))
+        groups.append(np.full(quota, group))
+    return np.concatenate(picked), np.concatenate(groups)
+
+
+def balanced_rows(corpus: TeacherCorpus, pools, total: int, floor: int, rng: np.random.Generator, label: str) -> list[Row]:
+    """An epoch of labeled rows whose loss weights are the inverse of their group's
+    count in the epoch, normalised so that the weights sum to 1 over the epoch: every
+    group carries the same total weight, whatever its size, so a group with a tenth of
+    another's rows weighs ten times as much per row. `Row.weight` is that weight times
+    the number of rows, a mean of 1."""
+    wanted, groups = draw_epoch(pools, total, floor, rng)
+    counts = Counter(groups.tolist())
+    print(f"{label}: {len(wanted)} rows, per group: "
+          + ", ".join(f"{corpus.group_names[g]} {n}" for g, n in sorted(counts.items())))
+    rows, row_groups = corpus.read(wanted)
+    kept = Counter(row_groups)
+    weights = {g: 1.0 / (len(kept) * n) for g, n in kept.items()}
+    assert abs(sum(weights[g] * n for g, n in kept.items()) - 1.0) < 1e-9
+    ratio = max(weights.values()) / min(weights.values())
+    print(f"{label}: weights sum to 1 over the epoch, one share per group; heaviest row {ratio:.0f}x the lightest")
+    count = len(rows)
+    return [row._replace(weight=weights[g] * count) for row, g in zip(rows, row_groups)]
+
+
 # ### The NAT
 
 
@@ -868,20 +1037,126 @@ def augment_row(
     )
 
 
-def build_batch(
+class EpochData(NamedTuple):
+    """An epoch's rows as padded arrays, ready to be sliced into batches.
+
+    `residues` and `labels` are (rows, MAX_RESIDUES) uint8, PAD past each sequence's
+    end; `lengths` counts the residues; `chain` is the chain id minus CHAIN_CALL_MIN, an
+    index into the transition tables; `chain_id` and `species_id` are the slots' targets.
+    """
+
+    residues: np.ndarray
+    labels: np.ndarray
+    lengths: np.ndarray
+    chain: np.ndarray
+    chain_id: np.ndarray
+    species_id: np.ndarray
+    weight: np.ndarray
+
+
+RESIDUE_IDS = np.full(256, INPUT_X, dtype=np.uint8)
+for _letter in INPUT_RESIDUES:
+    RESIDUE_IDS[ord(_letter)] = INPUT_RESIDUES.index(_letter) + 4
+FLANK_IDS = np.array([residue_id(letter) for letter in STANDARD_RESIDUES], dtype=np.uint8)
+FLANK_WIDTH = AUGMENT_FLANK + AUGMENT_EXTRA_FLANK_MAX  # the most one end can gain
+
+
+def pad_rows(flat: np.ndarray, lengths: np.ndarray) -> np.ndarray:
+    """The concatenated rows as a (rows, MAX_RESIDUES) matrix, PAD after each row."""
+    matrix = np.full((len(lengths), MAX_RESIDUES), PAD, dtype=np.uint8)
+    matrix[np.arange(MAX_RESIDUES)[None, :] < lengths[:, None]] = flat
+    return matrix
+
+
+def prepare_epoch(
     rows: list[Row],
-    indices: list[int],
     rng: np.random.Generator | None,
     augment: bool,
     max_flank: int = AUGMENT_FLANK,
     truncation_3p_rate: float = AUGMENT_TRUNCATION_RATE,
     extra_flank_rate: float = AUGMENT_EXTRA_FLANK_RATE,
+) -> EpochData:
+    """Pad (and, with `rng`, augment) a whole epoch at once.
+
+    The augmentation is augment_row's recipe, drawn for every row in numpy and applied
+    as polars list expressions, which run on every core: trimmed ends, then random
+    flanks the labels skip, then (with a chance) extra flank, none of it past the
+    model's context.
+    """
+    lengths = np.fromiter((len(row.sequence) for row in rows), dtype=np.int64, count=len(rows))
+    flat_residues = RESIDUE_IDS[np.frombuffer("".join(row.sequence for row in rows).encode("ascii"), dtype=np.uint8)]
+    flat_labels = np.fromiter(
+        itertools.chain.from_iterable(row.labels for row in rows), dtype=np.uint8, count=int(lengths.sum())
+    )
+    residues, labels = pad_rows(flat_residues, lengths), pad_rows(flat_labels, lengths)
+    if augment:
+        count = len(rows)
+        cut5 = np.where(rng.random(count) < AUGMENT_TRUNCATION_RATE, rng.integers(1, AUGMENT_TRUNCATION + 1, count), 0)
+        cut5 = np.minimum(cut5, lengths)
+        cut3 = np.where(rng.random(count) < truncation_3p_rate, rng.integers(1, AUGMENT_TRUNCATION + 1, count), 0)
+        cut3 = np.minimum(cut3, lengths - cut5)
+        core = lengths - cut5 - cut3
+        budget = MAX_RESIDUES - core
+        before = (rng.random(count) * (np.minimum(max_flank, budget) + 1)).astype(np.int64)
+        after = (rng.random(count) * (np.minimum(max_flank, budget - before) + 1)).astype(np.int64)
+        extra = rng.random(count) < extra_flank_rate
+        extra_before = rng.integers(AUGMENT_EXTRA_FLANK_MIN, AUGMENT_EXTRA_FLANK_MAX + 1, count)
+        before = before + np.where(extra, np.minimum(extra_before, budget - before), 0)
+        extra_after = rng.integers(AUGMENT_EXTRA_FLANK_MIN, AUGMENT_EXTRA_FLANK_MAX + 1, count)
+        after = after + np.where(extra, np.minimum(extra_after, budget - before - after), 0)
+        frame = pl.DataFrame(
+            {
+                "residues": pl.Series(residues).cast(pl.List(pl.UInt8)),
+                "labels": pl.Series(labels).cast(pl.List(pl.UInt8)),
+                "prefix": pl.Series(FLANK_IDS[rng.integers(0, len(FLANK_IDS), (count, FLANK_WIDTH))]).cast(pl.List(pl.UInt8)),
+                "suffix": pl.Series(FLANK_IDS[rng.integers(0, len(FLANK_IDS), (count, FLANK_WIDTH))]).cast(pl.List(pl.UInt8)),
+                "skips": pl.Series(np.full((count, FLANK_WIDTH), SKIP, dtype=np.uint8)).cast(pl.List(pl.UInt8)),
+                "pad": pl.Series(np.zeros((count, MAX_RESIDUES), dtype=np.uint8)).cast(pl.List(pl.UInt8)),
+                "cut5": cut5, "core": core, "before": before, "after": after,
+            }
+        )
+
+        def assemble(column: str, flank: str, end_flank: str) -> pl.Expr:
+            return (
+                pl.concat_list(
+                    pl.col(flank).list.head(pl.col("before")),
+                    pl.col(column).list.slice(pl.col("cut5"), pl.col("core")),
+                    pl.col(end_flank).list.head(pl.col("after")),
+                    pl.col("pad"),
+                )
+                .list.head(MAX_RESIDUES)
+                .list.to_array(MAX_RESIDUES)
+            )
+
+        out = frame.select(
+            assemble("residues", "prefix", "suffix").alias("residues"),
+            assemble("labels", "skips", "skips").alias("labels"),
+        )
+        residues = out["residues"].to_numpy()
+        labels = out["labels"].to_numpy()
+        lengths = before + core + after
+    return EpochData(
+        residues,
+        labels,
+        lengths,
+        np.array([NAT_CHAIN_IDS[row.chain] - CHAIN_CALL_MIN for row in rows], dtype=np.int64),
+        np.array([NAT_CHAIN_IDS[row.chain] for row in rows], dtype=np.int64),
+        np.array([NAT_SPECIES_IDS.get(row.species, 140) for row in rows], dtype=np.int64),
+        np.array([row.weight for row in rows], dtype=np.float32),
+    )
+
+
+def make_batch(
+    data: EpochData,
+    indices: np.ndarray,
+    device: torch.device,
     insertion_weight: float = 1.0,
     flank_skip_weight: float = 1.0,
     internal_skip_weight: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One padded batch: input ids, targets, per-row loss weights, residue mask, and
-    each sequence's chain as an index into the transition tables (chain id - 133).
+    """One padded batch, built on `device` from slices of the epoch's arrays: input ids,
+    targets, per-row loss weights, residue mask, and each sequence's chain as an index
+    into the transition tables (chain id - 133).
 
     The input rows are [SOS] + residues + [EOS] + [chain, species slots]; the targets
     hold the teacher's labels at the residue rows and the metadata's chain and species
@@ -893,52 +1168,53 @@ def build_batch(
     row is fatal only when a position row follows it in the same sequence. Such
     internal SKIPs get `internal_skip_weight`; SKIP rows with no position after them
     (prefix and postfix flanks, where SKIP is the correct label) get `flank_skip_weight`;
-    insertion rows get `insertion_weight`; everything else 1.
+    insertion rows get `insertion_weight`; everything else 1. Every weight is scaled by
+    the sequence's own weight.
     """
-    prepared = []
-    for index in indices:
-        row = rows[index]
-        sequence, labels = (
-            augment_row(row.sequence, row.labels, rng, max_flank, truncation_3p_rate, extra_flank_rate)
-            if augment
-            else (row.sequence, row.labels)
-        )
-        prepared.append((sequence, labels, row.chain, row.species))
-    width = max(len(sequence) for sequence, _, _, _ in prepared) + 4
-    ids, targets, weights, residue_mask = [], [], [], []
-    for sequence, labels, chain, species in prepared:
-        row_ids = [SOS] + [residue_id(letter) for letter in sequence] + [EOS, CHAIN_SLOT, SPECIES_SLOT]
-        row_targets = [PAD] + labels + [PAD, NAT_CHAIN_IDS[chain], NAT_SPECIES_IDS.get(species, 140)]
-        # A SKIP is internal when a position label follows it in this row.
-        position_after = [False] * (len(labels) + 1)
-        for index in range(len(labels) - 1, -1, -1):
-            position_after[index] = position_after[index + 1] or (
-                POSITION_MIN <= labels[index] <= POSITION_MAX
-            )
-        row_weights = [0.0] + [
-            (
-                internal_skip_weight
-                if target == SKIP and position_after[index]
-                else flank_skip_weight
-                if target == SKIP
-                else insertion_weight
-                if target == INSERTION
-                else 1.0
-            )
-            for index, target in enumerate(labels)
-        ] + [0.0, 1.0, 1.0]
-        padding = width - len(row_ids)
-        ids.append(row_ids + [PAD] * padding)
-        targets.append(row_targets + [PAD] * padding)
-        weights.append(row_weights + [0.0] * padding)
-        residue_mask.append([0] + [1] * len(labels) + [0] * (padding + 3))
-    return (
-        torch.tensor(ids, dtype=torch.long),
-        torch.tensor(targets, dtype=torch.long),
-        torch.tensor(weights, dtype=torch.float32),
-        torch.tensor(residue_mask, dtype=torch.bool),
-        torch.tensor([NAT_CHAIN_IDS[chain] - CHAIN_CALL_MIN for _, _, chain, _ in prepared], dtype=torch.long),
+    lengths = torch.from_numpy(data.lengths[indices]).to(device)
+    longest = int(lengths.max())
+    width = longest + 4
+    batch = len(indices)
+    rows = torch.arange(batch, device=device)
+    residues = torch.from_numpy(data.residues[indices, :longest]).to(device).long()
+    labels = torch.from_numpy(data.labels[indices, :longest]).to(device).long()
+    row_weight = torch.from_numpy(data.weight[indices]).to(device)
+
+    ids = torch.full((batch, width), PAD, dtype=torch.long, device=device)
+    ids[:, 0] = SOS
+    ids[:, 1 : 1 + longest] = residues
+    ids[rows, lengths + 1] = EOS
+    ids[rows, lengths + 2] = CHAIN_SLOT
+    ids[rows, lengths + 3] = SPECIES_SLOT
+
+    targets = torch.full((batch, width), PAD, dtype=torch.long, device=device)
+    targets[:, 1 : 1 + longest] = labels
+    targets[rows, lengths + 2] = torch.from_numpy(data.chain_id[indices]).to(device)
+    targets[rows, lengths + 3] = torch.from_numpy(data.species_id[indices]).to(device)
+
+    valid = torch.arange(longest, device=device)[None, :] < lengths[:, None]
+    is_position = (labels >= POSITION_MIN) & (labels <= POSITION_MAX)
+    # A SKIP is internal when a position label follows it in this row.
+    positions_from_here = is_position.flip(1).cumsum(1).flip(1)
+    position_after = (positions_from_here - is_position.long()) > 0
+    residue_weight = torch.ones(batch, longest, device=device)
+    residue_weight = torch.where(labels == INSERTION, torch.full_like(residue_weight, insertion_weight), residue_weight)
+    skip_weight = torch.where(
+        position_after,
+        torch.full_like(residue_weight, internal_skip_weight),
+        torch.full_like(residue_weight, flank_skip_weight),
     )
+    residue_weight = torch.where(labels == SKIP, skip_weight, residue_weight) * valid
+    weights = torch.zeros(batch, width, device=device)
+    weights[:, 1 : 1 + longest] = residue_weight
+    weights[rows, lengths + 2] = 1.0
+    weights[rows, lengths + 3] = 1.0
+    weights = weights * row_weight[:, None]
+
+    residue_mask = torch.zeros(batch, width, dtype=torch.bool, device=device)
+    residue_mask[:, 1 : 1 + longest] = valid
+    chain_index = torch.from_numpy(data.chain[indices]).to(device)
+    return ids, targets, weights, residue_mask, chain_index
 
 
 # ### The transition table and the lattice
@@ -1461,11 +1737,11 @@ def evaluate(
     positions = correct = chains = species = full = violations = sequences = 0
     breaks = insertion_rows = insertion_hits = span_ends = 0
     viterbi_correct = viterbi_full = 0
+    data = prepare_epoch(rows, None, False)
     with torch.inference_mode():
         for start in range(0, len(rows), batch_size):
-            indices = list(range(start, min(start + batch_size, len(rows))))
-            ids, targets, _, residue_mask, chain_index = build_batch(rows, indices, None, False)
-            ids, targets, residue_mask = ids.to(device), targets.to(device), residue_mask.to(device)
+            indices = np.arange(start, min(start + batch_size, len(rows)))
+            ids, targets, _, residue_mask, chain_index = make_batch(data, indices, device)
             logits = model(ids, pad_mask=ids == PAD)
             predicted = logits.argmax(dim=-1)
             if lattice is not None:
@@ -1540,6 +1816,7 @@ def train_model(
     args: argparse.Namespace,
     rng: np.random.Generator,
     lattice: "Lattice | None" = None,
+    resample=None,
 ) -> dict[str, float]:
     """The training loop: two AdamW groups, warmup-cosine schedule, one eval per epoch.
 
@@ -1574,23 +1851,21 @@ def train_model(
     step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
-        order = rng.permutation(len(training)).tolist()
+        if resample is not None and epoch > 1:
+            training = resample(epoch)  # a fresh draw of the epoch's rows
+        # The whole epoch is padded and augmented at once (polars, on every core); the
+        # batches are slices of it, assembled on the device.
+        data = prepare_epoch(
+            training, rng, not args.no_augment, args.max_flank, args.truncation_3p_rate, args.extra_flank_rate
+        )
+        order = rng.permutation(len(training))
         losses: list[float] = []
         off_lattice = 0
         for start in range(0, len(order), args.batch_size):
-            ids, targets, weights, residue_mask, chain_index = build_batch(
-                training,
-                order[start : start + args.batch_size],
-                rng,
-                not args.no_augment,
-                args.max_flank,
-                args.truncation_3p_rate,
-                args.extra_flank_rate,
-                args.insertion_weight,
-                args.flank_skip_weight,
-                args.internal_skip_weight,
+            batch = order[start : start + args.batch_size]
+            ids, targets, weights, residue_mask, chain_index = make_batch(
+                data, batch, device, args.insertion_weight, args.flank_skip_weight, args.internal_skip_weight
             )
-            ids, targets, weights = ids.to(device), targets.to(device), weights.to(device)
             logits = model(ids, pad_mask=ids == PAD)
             per_position = F.cross_entropy(
                 logits.transpose(1, 2), targets, label_smoothing=LABEL_SMOOTHING, reduction="none"
@@ -1610,7 +1885,10 @@ def train_model(
                 off_lattice += int((~on_lattice).sum())
                 if on_lattice.any() and args.crf_weight:
                     partition = lattice.log_partition(emissions, lengths, chain_index)
-                    sequence_loss = (partition - gold)[on_lattice].sum() / lengths[on_lattice].sum()
+                    row_weight = torch.from_numpy(data.weight[batch]).to(device)
+                    sequence_loss = (row_weight * (partition - gold))[on_lattice].sum() / (
+                        row_weight * lengths
+                    )[on_lattice].sum()
                     loss = loss + args.crf_weight * sequence_loss
             optimizer.zero_grad()
             loss.backward()
@@ -1878,6 +2156,20 @@ def parse_args() -> argparse.Namespace:
         "numberings) instead of counting one from the teacher's labels; --transitions "
         "none still switches the table off",
     )
+    parser.add_argument(
+        "--teacher-parquet",
+        type=Path,
+        default=None,
+        help="pre-computed teacher numberings (sequence, chain, species, positions, ...): "
+        "trains on these instead of labeling --data with the teachers. Every epoch draws "
+        "--epoch-rows rows, at least --min-per-group of each chain|species group, and "
+        "weights the rows by the inverse of their group's count in the draw",
+    )
+    parser.add_argument("--epoch-rows", type=int, default=1_000_000, help="rows drawn per epoch (default 1M)")
+    parser.add_argument("--min-per-group", type=int, default=1000,
+                        help="every chain|species group has at least this many rows in an epoch (all of it if smaller)")
+    parser.add_argument("--validation-cap", type=int, default=500,
+                        help="validation rows per group: 5%% of the group, at most this many")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "resources" / "nat")
     return parser.parse_args()
 
@@ -1926,8 +2218,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     DEVICE = resolve_device(args.device)
-    rows = load_corpus(args.data)
-    rows = subsample(rows, args.max_sequences, rng)
+    corpus = pools = None
+    if args.teacher_parquet is None:
+        rows = load_corpus(args.data)
+        rows = subsample(rows, args.max_sequences, rng)
     # The NAT's init is drawn before any teacher loads, so it depends on the seed only.
     model = NativeModel(args.layers).to(DEVICE)
     if args.init is not None:
@@ -1949,13 +2243,27 @@ def main() -> None:
             + (f"; encoder layers {', '.join(fresh)} start from the seeded init" if fresh else "")
         )
     print(f"device: {DEVICE}")
-    self_check_teachers()
-    rows = label_corpus(rows, args.label_cache)
-    rows = [row for row in rows if row.labels is not None]
-    if args.labels_only:
-        print(f"labels-only: {len(rows)} labeled rows in {args.label_cache}")
-        return
-    training, validation = split(rows, rng)
+    resample = None
+    if args.teacher_parquet is not None:
+        corpus = TeacherCorpus(args.teacher_parquet)
+        training_pools, validation_pools = corpus.pools(args.validation_cap, rng)
+        validation, _ = corpus.read(np.concatenate(list(validation_pools.values())))
+        print(f"validation: {len(validation)} rows, held out per group before any epoch is drawn")
+
+        def resample(epoch: int) -> list[Row]:
+            return balanced_rows(corpus, training_pools, args.epoch_rows, args.min_per_group,
+                                 np.random.default_rng([args.seed, 2, epoch]), f"epoch {epoch}")
+
+        training = resample(1)
+        rows = training + validation
+    else:
+        self_check_teachers()
+        rows = label_corpus(rows, args.label_cache)
+        rows = [row for row in rows if row.labels is not None]
+        if args.labels_only:
+            print(f"labels-only: {len(rows)} labeled rows in {args.label_cache}")
+            return
+        training, validation = split(rows, rng)
     if args.dump_val:
         dump_val(validation, args.dump_val)
         return
@@ -1973,7 +2281,7 @@ def main() -> None:
                 None if args.no_augment else (args.max_flank, args.truncation_3p_rate, args.extra_flank_rate),
             )
         lattice = Lattice(table, args.learn_transitions).to(DEVICE)
-    metrics = train_model(model, training, validation, args, rng, lattice)
+    metrics = train_model(model, training, validation, args, rng, lattice, resample)
     metrics.update(
         {
             "epochs": args.epochs,
