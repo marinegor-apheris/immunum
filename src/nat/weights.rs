@@ -31,10 +31,10 @@ struct Checkpoint {
 }
 
 const NAT: Checkpoint = Checkpoint {
-    manifest: include_bytes!("../../resources/nat/nat_4_2_128_512.json"),
-    data: include_bytes!("../../resources/nat/nat_4_2_128_512.f32"),
-    parameters: 445_972,
-    layers: 2,
+    manifest: include_bytes!("../../resources/nat/nat_4_4_128_512.json"),
+    data: include_bytes!("../../resources/nat/nat_4_4_128_512.f32"),
+    parameters: 842_516,
+    layers: 4,
 };
 
 /// The device the model runs on: Burn's `flex` CPU backend, the same device the
