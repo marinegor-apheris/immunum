@@ -1059,6 +1059,7 @@ for _letter in INPUT_RESIDUES:
     RESIDUE_IDS[ord(_letter)] = INPUT_RESIDUES.index(_letter) + 4
 FLANK_IDS = np.array([residue_id(letter) for letter in STANDARD_RESIDUES], dtype=np.uint8)
 FLANK_WIDTH = AUGMENT_FLANK + AUGMENT_EXTRA_FLANK_MAX  # the most one end can gain
+AUGMENT_CHUNK = 100_000  # rows augmented per polars pass
 
 
 def pad_rows(flat: np.ndarray, lengths: np.ndarray) -> np.ndarray:
@@ -1104,18 +1105,6 @@ def prepare_epoch(
         before = before + np.where(extra, np.minimum(extra_before, budget - before), 0)
         extra_after = rng.integers(AUGMENT_EXTRA_FLANK_MIN, AUGMENT_EXTRA_FLANK_MAX + 1, count)
         after = after + np.where(extra, np.minimum(extra_after, budget - before - after), 0)
-        frame = pl.DataFrame(
-            {
-                "residues": pl.Series(residues).cast(pl.List(pl.UInt8)),
-                "labels": pl.Series(labels).cast(pl.List(pl.UInt8)),
-                "prefix": pl.Series(FLANK_IDS[rng.integers(0, len(FLANK_IDS), (count, FLANK_WIDTH))]).cast(pl.List(pl.UInt8)),
-                "suffix": pl.Series(FLANK_IDS[rng.integers(0, len(FLANK_IDS), (count, FLANK_WIDTH))]).cast(pl.List(pl.UInt8)),
-                "skips": pl.Series(np.full((count, FLANK_WIDTH), SKIP, dtype=np.uint8)).cast(pl.List(pl.UInt8)),
-                "pad": pl.Series(np.zeros((count, MAX_RESIDUES), dtype=np.uint8)).cast(pl.List(pl.UInt8)),
-                "cut5": cut5, "core": core, "before": before, "after": after,
-            }
-        )
-
         def assemble(column: str, flank: str, end_flank: str) -> pl.Expr:
             return (
                 pl.concat_list(
@@ -1128,12 +1117,31 @@ def prepare_epoch(
                 .list.to_array(MAX_RESIDUES)
             )
 
-        out = frame.select(
-            assemble("residues", "prefix", "suffix").alias("residues"),
-            assemble("labels", "skips", "skips").alias("labels"),
-        )
-        residues = out["residues"].to_numpy()
-        labels = out["labels"].to_numpy()
+        # In chunks, so the list columns of a million rows never sit in memory together.
+        out_residues = np.empty_like(residues)
+        out_labels = np.empty_like(labels)
+        for low in range(0, count, AUGMENT_CHUNK):
+            high = min(low + AUGMENT_CHUNK, count)
+            size = high - low
+            frame = pl.DataFrame(
+                {
+                    "residues": pl.Series(residues[low:high]).cast(pl.List(pl.UInt8)),
+                    "labels": pl.Series(labels[low:high]).cast(pl.List(pl.UInt8)),
+                    "prefix": pl.Series(FLANK_IDS[rng.integers(0, len(FLANK_IDS), (size, FLANK_WIDTH))]).cast(pl.List(pl.UInt8)),
+                    "suffix": pl.Series(FLANK_IDS[rng.integers(0, len(FLANK_IDS), (size, FLANK_WIDTH))]).cast(pl.List(pl.UInt8)),
+                    "skips": pl.Series(np.full((size, FLANK_WIDTH), SKIP, dtype=np.uint8)).cast(pl.List(pl.UInt8)),
+                    "pad": pl.Series(np.zeros((size, MAX_RESIDUES), dtype=np.uint8)).cast(pl.List(pl.UInt8)),
+                    "cut5": cut5[low:high], "core": core[low:high],
+                    "before": before[low:high], "after": after[low:high],
+                }
+            )
+            out = frame.select(
+                assemble("residues", "prefix", "suffix").alias("residues"),
+                assemble("labels", "skips", "skips").alias("labels"),
+            )
+            out_residues[low:high] = out["residues"].to_numpy()
+            out_labels[low:high] = out["labels"].to_numpy()
+        residues, labels = out_residues, out_labels
         lengths = before + core + after
     return EpochData(
         residues,
@@ -1877,6 +1885,9 @@ def train_model(
     for epoch in range(1, args.epochs + 1):
         model.train()
         if resample is not None and epoch > 1:
+            # Drop the last epoch's rows and arrays first: two epochs at once would not fit
+            # next to another process in memory.
+            training = data = None
             training = resample(epoch)  # a fresh draw of the epoch's rows
         # The whole epoch is padded and augmented at once (polars, on every core); the
         # batches are slices of it, assembled on the device.
@@ -2287,7 +2298,7 @@ def main() -> None:
                                  np.random.default_rng([args.seed, 2, epoch]), f"epoch {epoch}")
 
         training = resample(1)
-        rows = training + validation
+        rows = validation  # all the metadata the manifest needs; the epoch's rows stay with train_model
     else:
         self_check_teachers()
         rows = label_corpus(rows, args.label_cache)
@@ -2313,13 +2324,16 @@ def main() -> None:
                 None if args.no_augment else (args.max_flank, args.truncation_3p_rate, args.extra_flank_rate),
             )
         lattice = Lattice(table, args.learn_transitions).to(DEVICE)
-    metrics = train_model(model, training, validation, args, rng, lattice, resample)
+    train_count = len(training)
+    holder = [training]
+    del training  # train_model owns the rows now, so it can free them between epochs
+    metrics = train_model(model, holder.pop(), validation, args, rng, lattice, resample)
     metrics.update(
         {
             "epochs": args.epochs,
             "seed": args.seed,
             "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
-            "train_sequences": len(training),
+            "train_sequences": train_count,
             "validation_sequences": len(validation),
             "teacher_stems": sorted({TEACHER_STEMS[row.chain] for row in rows}),
             "augmented": not args.no_augment,
