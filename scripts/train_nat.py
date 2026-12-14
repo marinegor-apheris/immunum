@@ -1359,6 +1359,28 @@ def count_transitions(
     return TransitionTable(steps, insertions, shared_steps, shared_insertions, mode)
 
 
+def load_exported_table(document: dict) -> TransitionTable:
+    """A table in the rows src/nat/decode.rs reads (resources/nat/transitions.json):
+    per chain, `step` rows [state, position, score] and `insertion` rows [state, score],
+    and a `shared` table for the chains without their own."""
+    tables = document["tables"]
+
+    def rows(table: dict) -> tuple[dict[tuple[int, int], float], dict[int, float]]:
+        steps = {(int(state), int(position)): float(score) for state, position, score in table["step"]}
+        insertions = {int(state): float(score) for state, score in table["insertion"]}
+        return steps, insertions
+
+    shared_steps, shared_insertions = rows(tables["shared"])
+    steps, insertions = [], []
+    for name in NAT_CHAIN_NAMES:
+        chain_steps, chain_insertions = rows(tables[name]) if name in tables else (shared_steps, shared_insertions)
+        steps.append(dict(chain_steps))
+        insertions.append(dict(chain_insertions))
+    listed = ", ".join(f"{name} {len(steps[i])}+{len(insertions[i])}" for i, name in enumerate(NAT_CHAIN_NAMES))
+    print(f"transitions (exported table): steps+insertion sites per chain: {listed}; shared {len(shared_steps)}+{len(shared_insertions)}")
+    return TransitionTable(steps, insertions, shared_steps, shared_insertions, "per-chain")
+
+
 def load_transition_table(path: Path) -> TransitionTable:
     """Read a table extracted from reference numberings (extract_transition_table.py).
 
@@ -1369,7 +1391,10 @@ def load_transition_table(path: Path) -> TransitionTable:
     heavy chain's id and is left out. Entries below TRANSITION_FLOOR are dropped and
     insertions are kept only at legal anchors.
     """
-    chains = json.loads(path.read_text())["chains"]
+    document = json.loads(path.read_text())
+    if "tables" in document:
+        return load_exported_table(document)
+    chains = document["chains"]
     distributions: dict[int, dict[int, dict[int, float]]] = {}
     weights: dict[int, float] = {}
     for chain, name in enumerate(NAT_CHAIN_NAMES):
@@ -2143,6 +2168,12 @@ def parse_args() -> argparse.Namespace:
         "reads; the chain and species slots always train at 1",
     )
     parser.add_argument(
+        "--count-transitions",
+        action="store_true",
+        help="count the table from the training rows' teacher labels instead of reading "
+        "--transitions-file (the table then differs from the one the decoder embeds)",
+    )
+    parser.add_argument(
         "--learn-transitions",
         action="store_true",
         help="fine-tune the listed scores of the transition table with the model instead of "
@@ -2151,10 +2182,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--transitions-file",
         type=Path,
-        default=None,
-        help="use this transition table (extract_transition_table.py's JSON, from reference "
-        "numberings) instead of counting one from the teacher's labels; --transitions "
-        "none still switches the table off",
+        default=REPO_ROOT / "resources" / "nat" / "transitions.json",
+        help="the transition table of the Viterbi and the loss: by default resources/nat/transitions.json, "
+        "the one table the Rust decoder embeds. Either that file's format or "
+        "extract_transition_table.py's JSON from reference numberings; --transitions none "
+        "switches the table off",
     )
     parser.add_argument(
         "--teacher-parquet",
@@ -2271,7 +2303,7 @@ def main() -> None:
     if args.transitions != "none":
         self_check_lattice()
         # Its own generator: counting the table must not shift the training's draws.
-        if args.transitions_file is not None:
+        if not args.count_transitions:
             table = load_transition_table(args.transitions_file)
         else:
             table = count_transitions(

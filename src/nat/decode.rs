@@ -37,13 +37,11 @@ use crate::nat::{
 pub(crate) const SKIP_BREAK_PENALTY: f32 = 3.0;
 
 /// Transition scores for the Viterbi: how plausible it is that IMGT position `q` follows
-/// position `p`, or that an insertion follows `p`. `scripts/train_nat.py` counts them
-/// from the teacher's labels, trains the model against them, and writes them into the
-/// checkpoint's manifest under `transitions`. A checkpoint without that key has no
-/// table of its own and uses the one embedded in the binary
-/// (`resources/nat/transitions.json`). The JSON file that
-/// `IMMUNUM_NAT_TRANSITIONS` names, when the variable is set, replaces the
-/// checkpoint's table: that is for experiments.
+/// position `p`, or that an insertion follows `p`. There is one table, embedded from
+/// `resources/nat/transitions.json`, and `scripts/train_nat.py` reads the same file to
+/// train the model against it. The checkpoint's manifest is not consulted. The JSON file
+/// that `IMMUNUM_NAT_TRANSITIONS` names, when the variable is set, replaces the table:
+/// that is for experiments.
 pub(crate) struct Transitions {
     /// For every target position, the listed predecessors (0 is "not started") and the
     /// score of that step. A forward step that is not listed scores `floor`.
@@ -78,15 +76,9 @@ fn load_transitions() -> std::collections::HashMap<String, Transitions> {
             let text = std::fs::read_to_string(&path).expect("the transition table file is readable");
             serde_json::from_str(&text).expect("the transition table is JSON")
         }
-        Err(_) => {
-            let manifest: serde_json::Value =
-                serde_json::from_slice(weights::manifest()).expect("the weight manifest is not JSON");
-            match manifest.get("transitions") {
-                Some(table) if !table.is_null() => table.clone(),
-                _ => serde_json::from_slice(weights::embedded_transitions())
-                    .expect("the embedded transition table is JSON"),
-            }
-        }
+        // The one table: resources/nat/transitions.json, which the training reads too.
+        Err(_) => serde_json::from_slice(weights::embedded_transitions())
+            .expect("the embedded transition table is JSON"),
     };
     let floor = json["floor"].as_f64().expect("floor") as f32;
     let weight = json["weight"].as_f64().unwrap_or(1.0) as f32;

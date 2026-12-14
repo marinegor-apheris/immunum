@@ -43,15 +43,8 @@ pub(crate) fn device() -> Device {
     crate::anarcii::weights::device()
 }
 
-/// The checkpoint's manifest: the tensor list, and the transition table when the
-/// checkpoint was trained with one.
-pub(crate) fn manifest() -> &'static [u8] {
-    NAT.manifest
-}
-
 /// The transition table embedded in the binary (`scripts/export_transition_table.py`
-/// converts the reference-numbering table into it). It serves a checkpoint whose
-/// manifest carries no `transitions` of its own.
+/// converts a table into it): the only table, for the decoder and for training.
 pub(crate) fn embedded_transitions() -> &'static [u8] {
     include_bytes!("../../resources/nat/transitions.json")
 }
