@@ -36,6 +36,77 @@ use crate::nat::{
 /// early termination. 0 disables it (the unconstrained best path).
 pub(crate) const SKIP_BREAK_PENALTY: f32 = 3.0;
 
+/// Transition scores for the Viterbi: how plausible it is that IMGT position `q` follows
+/// position `p`, or that an insertion follows `p`. `scripts/train_nat.py` counts them
+/// from the teacher's labels, trains the model against them, and writes them into the
+/// checkpoint's manifest under `transitions`. A checkpoint without that key has no
+/// table of its own and uses the one embedded in the binary
+/// (`resources/nat/transitions.json`). The JSON file that
+/// `IMMUNUM_NAT_TRANSITIONS` names, when the variable is set, replaces the
+/// checkpoint's table: that is for experiments.
+pub(crate) struct Transitions {
+    /// For every target position, the listed predecessors (0 is "not started") and the
+    /// score of that step. A forward step that is not listed scores `floor`.
+    into: Vec<Vec<(u8, f32)>>,
+    /// The score of an insertion while at each position.
+    insertion: [f32; 129],
+    /// The score of any forward step the table does not list.
+    floor: f32,
+}
+
+/// The table for `chain`: its own if the file has one, else the file's `shared` table.
+fn transitions_for(chain: Chain) -> Option<&'static Transitions> {
+    static TABLES: std::sync::OnceLock<std::collections::HashMap<String, Transitions>> =
+        std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(load_transitions);
+    let name = match chain {
+        Chain::IGH => "IGH",
+        Chain::IGK => "IGK",
+        Chain::IGL => "IGL",
+        Chain::TRA => "TRA",
+        Chain::TRB => "TRB",
+        Chain::TRG => "TRG",
+        Chain::TRD => "TRD",
+    };
+    tables.get(name).or_else(|| tables.get("shared"))
+}
+
+fn load_transitions() -> std::collections::HashMap<String, Transitions> {
+    let mut tables = std::collections::HashMap::new();
+    let json: serde_json::Value = match std::env::var("IMMUNUM_NAT_TRANSITIONS") {
+        Ok(path) => {
+            let text = std::fs::read_to_string(&path).expect("the transition table file is readable");
+            serde_json::from_str(&text).expect("the transition table is JSON")
+        }
+        Err(_) => {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(weights::manifest()).expect("the weight manifest is not JSON");
+            match manifest.get("transitions") {
+                Some(table) if !table.is_null() => table.clone(),
+                _ => serde_json::from_slice(weights::embedded_transitions())
+                    .expect("the embedded transition table is JSON"),
+            }
+        }
+    };
+    let floor = json["floor"].as_f64().expect("floor") as f32;
+    let weight = json["weight"].as_f64().unwrap_or(1.0) as f32;
+    for (name, table) in json["tables"].as_object().expect("tables") {
+        let mut into = vec![Vec::new(); 129];
+        for entry in table["step"].as_array().expect("step") {
+            let from = entry[0].as_u64().expect("from") as u8;
+            let to = entry[1].as_u64().expect("to") as usize;
+            into[to].push((from, weight * entry[2].as_f64().expect("score") as f32));
+        }
+        let mut insertion = [weight * floor; 129];
+        for entry in table["insertion"].as_array().expect("insertion") {
+            insertion[entry[0].as_u64().expect("from") as usize] =
+                weight * entry[1].as_f64().expect("score") as f32;
+        }
+        tables.insert(name.clone(), Transitions { into, insertion, floor: weight * floor });
+    }
+    tables
+}
+
 /// Numbers `sequence` with the single-pass model, or says why it couldn't.
 ///
 /// The chain call is restricted to `options.allowed_chains` when it is not empty, the
@@ -76,7 +147,7 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
     let emissions: Vec<Vec<f32>> = (1..=residues)
         .map(|position| log_softmax(row(position)))
         .collect();
-    let labels = viterbi(&emissions);
+    let labels = viterbi_with(&emissions, transitions_for(chain));
 
     // The stream post-processing reads: the chain call first, then one label per
     // residue, then the end of the numbering. The top logit of a step is the largest
@@ -243,7 +314,13 @@ fn insertion_anchor_is_legal(position: u8) -> bool {
             .any(|&(start, end)| (start..=end).contains(&position))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn viterbi(emissions: &[Vec<f32>]) -> Vec<u16> {
+    viterbi_with(emissions, None)
+}
+
+/// The Viterbi with optional transition scores added to the emissions.
+pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transitions>) -> Vec<u16> {
     /// The states: no position yet, then 1 to 128.
     const STATES: usize = 129;
     /// The label id of IMGT position `position`.
@@ -272,12 +349,26 @@ pub(crate) fn viterbi(emissions: &[Vec<f32>]) -> Vec<u16> {
                 best_so_far = best[state - 1];
                 best_previous = (state - 1) as u8;
             }
-            let score = emission(position_id(position)) + best_so_far;
+            // Without a table any smaller state is an equally good predecessor. With one,
+            // an unlisted forward step scores the floor and a listed one its own score.
+            let mut arrive = best_so_far;
+            let mut previous = best_previous;
+            if let Some(table) = transitions {
+                arrive += table.floor;
+                for &(from, step) in &table.into[state] {
+                    let candidate = best[usize::from(from)] + step;
+                    if candidate > arrive {
+                        arrive = candidate;
+                        previous = from;
+                    }
+                }
+            }
+            let score = emission(position_id(position)) + arrive;
             if score > next[state] {
                 next[state] = score;
                 next_choices[state] = Choice {
                     label: position_id(position),
-                    previous: best_previous,
+                    previous,
                 };
             }
         }
@@ -302,7 +393,9 @@ pub(crate) fn viterbi(emissions: &[Vec<f32>]) -> Vec<u16> {
                 };
             }
             if state > 0 && insertion_anchor_is_legal(state as u8) {
-                let insertion = emission(INSERTION) + score;
+                let insertion = emission(INSERTION)
+                    + score
+                    + transitions.map_or(0.0, |table| table.insertion[state]);
                 if insertion > next[state] {
                     next[state] = insertion;
                     next_choices[state] = Choice {
@@ -352,6 +445,53 @@ mod tests {
     #[test]
     fn an_empty_row_list_labels_nothing() {
         assert!(viterbi(&[]).is_empty());
+    }
+
+    /// A table that lists one step, 9 to 11, and scores everything else at the floor.
+    fn table_listing_nine_to_eleven() -> Transitions {
+        let mut into = vec![Vec::new(); 129];
+        into[11].push((9u8, -0.01f32));
+        Transitions {
+            into,
+            insertion: [-9.2; 129],
+            floor: -9.2,
+        }
+    }
+
+    #[test]
+    fn a_listed_step_beats_an_unlisted_one_the_emissions_cannot_tell_apart() {
+        // After 9 the rows score 10 and 11 alike; the table knows 9 is followed by 11.
+        let emissions = vec![
+            row(&[(position(9), -0.1)]),
+            row(&[(position(10), -1.0), (position(11), -1.0)]),
+        ];
+        let table = table_listing_nine_to_eleven();
+        assert_eq!(
+            viterbi_with(&emissions, Some(&table)),
+            vec![position(9), position(11)]
+        );
+    }
+
+    #[test]
+    fn an_unlisted_step_costs_the_floor_but_is_not_forbidden() {
+        // The row is sure of 10: the unlisted step 9 to 10 pays the floor and still wins
+        // over the listed step to an 11 the row scores far lower.
+        let emissions = vec![
+            row(&[(position(9), -0.1)]),
+            row(&[(position(10), -0.1), (position(11), -20.0)]),
+        ];
+        let table = table_listing_nine_to_eleven();
+        assert_eq!(
+            viterbi_with(&emissions, Some(&table)),
+            vec![position(9), position(10)]
+        );
+    }
+
+    #[test]
+    fn the_embedded_checkpoint_table_parses_when_it_has_one() {
+        // Whatever the embedded manifest holds, with or without `transitions`, loading
+        // must not panic; a chain then has its own table, the shared one, or none.
+        let _ = transitions_for(Chain::IGH);
     }
 
     #[test]

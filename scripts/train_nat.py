@@ -21,11 +21,21 @@ and pins torch to the CPU wheel, whose default pulls a multi-gigabyte CUDA stack
 
 The NAT replaces the seq2seq decoding of the ANARCII port with one encoder pass that
 labels every residue position and two tail slots (chain, species); the Rust side
-decodes with a hardcoded monotonic Viterbi over the per-position label table, where
-IMGT numbers may never decrease. The encoder reuses the architecture of
-src/anarcii/model.rs verbatim (post-norm, 4 heads, hidden 128, FF 512); only the input
+decodes with a monotonic Viterbi over the per-position label table, where IMGT numbers
+may never decrease. The encoder reuses the layer of src/anarcii/model.rs verbatim
+(post-norm, 4 heads, hidden 128, FF 512), stacked --layers deep; only the input
 vocabulary grows from 25 to 27 tokens for the two slot tokens, and the output
 projection labels all 148 unified vocabulary ids at every position.
+
+The Viterbi also scores the step from one label to the next with a transition table:
+how often IMGT position q follows position p, and how often an insertion follows p.
+The table is counted here from the teacher's labels of the training split (per chain,
+species averaged, shrunk towards the average of the chains), stored in the checkpoint's
+manifest, and read by the Rust side. Training uses the same table: beside the
+per-position cross-entropy, the loss has a sequence-level term, the negative
+log-likelihood of the teacher's whole labelling under the Viterbi's own lattice (a
+conditional random field), so the encoder is fitted to the read-off that ships.
+--transitions none switches the table and that term off, which is the old recipe.
 
 The pipeline: load and clean the corpus, subsample it stratified by chain, split off a
 seeded random 2% validation set, label every sequence with the ported ANARCII teachers
@@ -38,8 +48,9 @@ blobs and manifests and must reproduce the first golden fixture of the antibody 
 TCR models (the chain call and the score, within 0.1): a mismatch means the teacher
 port is wrong, and the script aborts rather than train on garbage.
 
-The export contract is the checkpoint stub's manifest
-(resources/nat/nat_4_2_128_512.json): 28 tensors, 445,972 parameters, and within each
+The export contract is the checkpoint stub's manifest, when resources/nat holds one
+for the run's shape (nat_4_2_128_512.json for two layers: 28 tensors, 445,972
+parameters), and within each
 encoder layer the blob order is the two layer norms first (self-attention, then
 feed-forward), then the packed attention projections, then the feed-forward linears.
 Every parameter trains, the feed-forward norm included. The module declares its
@@ -69,6 +80,12 @@ Flags:
     --max-flank N      the flank augmentation's largest junk run per end (default 40)
     --truncation-3p-rate X  the 3'-end truncation rate (default 0.15)
     --extra-flank-rate X  chance of 5-20 extra random residues at each end (default 0.3)
+    --layers N         encoder layers (default 4; the first checkpoint had 2)
+    --transitions MODE the transition table: per-chain (default), shared (one table for
+                       every chain) or none (no table, cross-entropy only)
+    --crf-weight X     weight of the sequence-level term (default 1.0)
+    --ce-weight X      weight of the per-residue cross-entropy (default 1.0)
+    --learn-transitions  fine-tune the table's listed scores instead of keeping the counts
     --out-dir PATH     where the checkpoint lands (default <repo>/resources/nat)
 """
 
@@ -90,7 +107,6 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEACHER_DIR = REPO_ROOT / "resources" / "anarcii"
 FIXTURE_DIR = REPO_ROOT / "fixtures"
-NAT_STEM = "nat_4_2_128_512"
 CORPUS_FILE = "antigen_receptors_sample.parquet"
 
 # The unified vocabularies: the tokenizer's specials and residues, the slot tokens the
@@ -134,7 +150,25 @@ TEACHER_CHAIN_NAMES_TCR = {133: "A", 134: "B", 135: "G", 136: "D"}
 # The checkpoints' shape, shared with src/anarcii/model.rs.
 HIDDEN, HEADS, FF, MAX_LENGTH = 128, 4, 512, 210
 HEAD_DIM = HIDDEN // HEADS
-LAYERS = 2
+DEFAULT_LAYERS = 4
+
+
+def nat_stem(layers: int) -> str:
+    """The checkpoint's file stem: heads, layers, hidden and feed-forward width."""
+    return f"nat_{HEADS}_{layers}_{HIDDEN}_{FF}"
+
+
+# The lattice of the Rust Viterbi (src/nat/decode.rs), which the sequence-level loss
+# mirrors: the state is the last IMGT position reached, 0 for none yet.
+STATES = 129
+SKIP_BREAK_PENALTY = 3.0  # a SKIP once numbering has started; the same constant as decode.rs
+CDR_RANGES = ((27, 38), (56, 65), (105, 117))  # postprocess.rs: insertions inside a CDR
+CDR_INSERTION_STARTS = (32, 60, 111)  # may only anchor at these positions
+NAT_CHAIN_NAMES = ("IGH", "IGL", "IGK", "TRA", "TRB", "TRG", "TRD")  # chain ids 133..=139
+TRANSITION_FLOOR = 1e-4  # the probability of a forward step the table does not list
+TRANSITION_KAPPA = 2.0  # pseudo-observations of the shared table in each chain's table
+TRANSITION_GROUP_CAP = 1000  # a species (or chain) weighs in by its sequences, up to this many
+NEG = -1e5  # "impossible" in the lattice sums: finite, so no gradient ever sees inf - inf
 MAX_RESIDUES = 200  # the model's context cap, and the corpus's length filter
 
 # The training recipe.
@@ -758,11 +792,11 @@ class NativeEncoderLayer(nn.Module):
 class NativeEncoder(nn.Module):
     """The reused encoder over 27 input tokens: residues plus the two slot tokens."""
 
-    def __init__(self) -> None:
+    def __init__(self, layers: int) -> None:
         super().__init__()
         self.tok_embedding = nn.Embedding(INPUT_VOCAB, HIDDEN)
         self.pos_embedding = nn.Embedding(MAX_LENGTH, HIDDEN)
-        self.layers = nn.ModuleList(NativeEncoderLayer() for _ in range(LAYERS))
+        self.layers = nn.ModuleList(NativeEncoderLayer() for _ in range(layers))
 
     def forward(self, ids: torch.Tensor, pad_mask: torch.Tensor | None = None) -> torch.Tensor:
         positions = torch.arange(ids.shape[1], device=ids.device)
@@ -779,9 +813,9 @@ class NativeModel(nn.Module):
     species logits at the two slot rows the input appends.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, layers: int = DEFAULT_LAYERS) -> None:
         super().__init__()
-        self.encoder = NativeEncoder()
+        self.encoder = NativeEncoder(layers)
         self.fc_out = nn.Linear(HIDDEN, OUTPUT_VOCAB)
 
     def forward(self, ids: torch.Tensor, pad_mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -845,8 +879,9 @@ def build_batch(
     insertion_weight: float = 1.0,
     flank_skip_weight: float = 1.0,
     internal_skip_weight: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One padded batch: input ids, targets, per-row loss weights and residue mask.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One padded batch: input ids, targets, per-row loss weights, residue mask, and
+    each sequence's chain as an index into the transition tables (chain id - 133).
 
     The input rows are [SOS] + residues + [EOS] + [chain, species slots]; the targets
     hold the teacher's labels at the residue rows and the metadata's chain and species
@@ -902,7 +937,479 @@ def build_batch(
         torch.tensor(targets, dtype=torch.long),
         torch.tensor(weights, dtype=torch.float32),
         torch.tensor(residue_mask, dtype=torch.bool),
+        torch.tensor([NAT_CHAIN_IDS[chain] - CHAIN_CALL_MIN for _, _, chain, _ in prepared], dtype=torch.long),
     )
+
+
+# ### The transition table and the lattice
+
+
+class TransitionTable(NamedTuple):
+    """The counted table: per chain, the log-score of every listed step and insertion.
+
+    `steps[chain][(state, position)]` scores IMGT `position` following `state` (0 is
+    "numbering not started", so its row is where a numbering starts), and
+    `insertions[chain][state]` an insertion while at `state`. `chain` is the NAT chain
+    id minus 133. The shared table is the average of the chains, and the fallback the
+    Rust side uses for a chain without a table of its own.
+    """
+
+    steps: list[dict[tuple[int, int], float]]
+    insertions: list[dict[int, float]]
+    shared_steps: dict[tuple[int, int], float]
+    shared_insertions: dict[int, float]
+    mode: str
+
+
+def label_events(labels: list[int]):
+    """The (state, event) pairs of one labelling: a position 1..=128, or INSERTION.
+
+    SKIP is not an event of the table: the lattice scores it with a constant. An
+    insertion before any position has nothing to attach to and is left out.
+    """
+    state = 0
+    for token in labels:
+        if POSITION_MIN <= token <= POSITION_MAX:
+            position = token - 3
+            yield state, position
+            state = position
+        elif token == INSERTION and state:
+            yield state, INSERTION
+
+
+def count_transitions(
+    rows: list[Row],
+    mode: str,
+    rng: np.random.Generator,
+    augment: tuple[int, float, float] | None,
+) -> TransitionTable:
+    """Count the table from the training rows' teacher labels.
+
+    With augmentation on, each row is counted once as the loss will see it (its ends
+    trimmed at the augmentation's rate), so the start row of the table knows that a
+    numbering can begin a few positions in. Within a chain the species are averaged as
+    probabilities, not pooled as counts, each weighted by its sequences up to
+    TRANSITION_GROUP_CAP: the well-covered species count equally, so the largest does
+    not own the table, and a handful of sequences (the V-NARs, which share the heavy
+    chain's id) cannot move it. The chains are averaged the same way into the shared
+    table. `per-chain` shrinks each chain towards the shared table, which is worth
+    TRANSITION_KAPPA observations at every state; `shared` gives every chain the
+    shared table.
+    """
+    counts: dict[int, dict[str, dict[int, Counter]]] = {}
+    sizes: dict[int, Counter] = {}
+    for row in rows:
+        labels = row.labels if augment is None else augment_row(row.sequence, row.labels, rng, *augment)[1]
+        chain = NAT_CHAIN_IDS[row.chain] - CHAIN_CALL_MIN
+        sizes.setdefault(chain, Counter())[row.species] += 1
+        by_state = counts.setdefault(chain, {}).setdefault(row.species, {})
+        for state, event in label_events(labels):
+            by_state.setdefault(state, Counter())[event] += 1
+
+    def normalise(counter: Counter) -> dict[int, float]:
+        total = sum(counter.values())
+        return {event: count / total for event, count in counter.items()}
+
+    def average(weighted: list[tuple[float, dict[int, float]]]) -> dict[int, float]:
+        total = sum(weight for weight, _ in weighted)
+        events = set().union(*(distribution for _, distribution in weighted))
+        return {
+            event: sum(weight * distribution.get(event, 0.0) for weight, distribution in weighted) / total
+            for event in events
+        }
+
+    # Per chain: the species-averaged distribution of every state, and its observations.
+    chain_probabilities: dict[int, dict[int, dict[int, float]]] = {}
+    chain_observations: dict[int, dict[int, int]] = {}
+    for chain, by_species in counts.items():
+        groups = [
+            (min(sizes[chain][species], TRANSITION_GROUP_CAP), by_species[species]) for species in sorted(by_species)
+        ]
+        states = set().union(*(group for _, group in groups))
+        chain_probabilities[chain] = {
+            state: average([(weight, normalise(group[state])) for weight, group in groups if state in group])
+            for state in states
+        }
+        chain_observations[chain] = {
+            state: sum(sum(group[state].values()) for _, group in groups if state in group) for state in states
+        }
+    states = set().union(*chain_probabilities.values()) if chain_probabilities else set()
+    chain_weight = {chain: min(sum(sizes[chain].values()), TRANSITION_GROUP_CAP) for chain in chain_probabilities}
+    shared = {
+        state: average(
+            [(chain_weight[chain], p[state]) for chain, p in chain_probabilities.items() if state in p]
+        )
+        for state in states
+    }
+
+    def entries(probabilities: dict[int, dict[int, float]]) -> tuple[dict[tuple[int, int], float], dict[int, float]]:
+        steps: dict[tuple[int, int], float] = {}
+        insertions: dict[int, float] = {}
+        for state, distribution in probabilities.items():
+            for event, probability in distribution.items():
+                if probability < TRANSITION_FLOOR:
+                    continue
+                if event == INSERTION:
+                    if insertion_anchor_is_legal(state):
+                        insertions[state] = math.log(probability)
+                else:
+                    steps[(state, event)] = math.log(probability)
+        return steps, insertions
+
+    shared_steps, shared_insertions = entries(shared)
+    steps, insertions = [], []
+    for chain in range(len(NAT_CHAIN_NAMES)):
+        if mode == "shared" or chain not in chain_probabilities:
+            steps.append(dict(shared_steps))
+            insertions.append(dict(shared_insertions))
+            continue
+        own, observed = chain_probabilities[chain], chain_observations[chain]
+        shrunk = {}
+        for state in states:
+            n = observed.get(state, 0)
+            events = set(own.get(state, {})) | set(shared[state])
+            shrunk[state] = {
+                event: (n * own.get(state, {}).get(event, 0.0) + TRANSITION_KAPPA * shared[state].get(event, 0.0))
+                / (n + TRANSITION_KAPPA)
+                for event in events
+            }
+        chain_steps, chain_insertions = entries(shrunk)
+        steps.append(chain_steps)
+        insertions.append(chain_insertions)
+    listed = ", ".join(
+        f"{name} {len(steps[chain])}+{len(insertions[chain])}" for chain, name in enumerate(NAT_CHAIN_NAMES)
+    )
+    print(f"transitions ({mode}): steps+insertion sites per chain: {listed}; shared {len(shared_steps)}+{len(shared_insertions)}")
+    return TransitionTable(steps, insertions, shared_steps, shared_insertions, mode)
+
+
+def load_transition_table(path: Path) -> TransitionTable:
+    """Read a table extracted from reference numberings (extract_transition_table.py).
+
+    Its chains hold `log_score[state][position or "ins"]` (already smoothed per chain)
+    and the `start` counts of the first position. The scores are used as they are; the
+    shared table is the average of the chains' probabilities, each chain weighing in by
+    its sequences up to TRANSITION_GROUP_CAP, as count_transitions does. VNAR shares the
+    heavy chain's id and is left out. Entries below TRANSITION_FLOOR are dropped and
+    insertions are kept only at legal anchors.
+    """
+    chains = json.loads(path.read_text())["chains"]
+    distributions: dict[int, dict[int, dict[int, float]]] = {}
+    weights: dict[int, float] = {}
+    for chain, name in enumerate(NAT_CHAIN_NAMES):
+        if name not in chains:
+            continue
+        entry = chains[name]
+        by_state: dict[int, dict[int, float]] = {}
+        total = sum(entry["start"].values())
+        by_state[0] = {int(position): count / total for position, count in entry["start"].items()}
+        for state, scores in entry["log_score"].items():
+            by_state[int(state)] = {
+                INSERTION if event == "ins" else int(event): math.exp(score) for event, score in scores.items()
+            }
+        distributions[chain] = by_state
+        weights[chain] = min(entry["sequences"], TRANSITION_GROUP_CAP)
+    if not distributions:
+        fail(f"{path} holds none of the chains {NAT_CHAIN_NAMES}")
+
+    def entries(probabilities: dict[int, dict[int, float]]) -> tuple[dict[tuple[int, int], float], dict[int, float]]:
+        steps: dict[tuple[int, int], float] = {}
+        insertions: dict[int, float] = {}
+        for state, distribution in probabilities.items():
+            for event, probability in distribution.items():
+                if probability < TRANSITION_FLOOR:
+                    continue
+                if event == INSERTION:
+                    if insertion_anchor_is_legal(state):
+                        insertions[state] = math.log(probability)
+                else:
+                    steps[(state, event)] = math.log(probability)
+        return steps, insertions
+
+    states = set().union(*distributions.values())
+    shared: dict[int, dict[int, float]] = {}
+    for state in states:
+        having = [chain for chain in distributions if state in distributions[chain]]
+        total = sum(weights[chain] for chain in having)
+        events = set().union(*(distributions[chain][state] for chain in having))
+        shared[state] = {
+            event: sum(weights[chain] * distributions[chain][state].get(event, 0.0) for chain in having) / total
+            for event in events
+        }
+    shared_steps, shared_insertions = entries(shared)
+    steps, insertions = [], []
+    for chain in range(len(NAT_CHAIN_NAMES)):
+        if chain in distributions:
+            chain_steps, chain_insertions = entries(distributions[chain])
+        else:
+            chain_steps, chain_insertions = dict(shared_steps), dict(shared_insertions)
+        steps.append(chain_steps)
+        insertions.append(chain_insertions)
+    listed = ", ".join(f"{name} {len(steps[i])}+{len(insertions[i])}" for i, name in enumerate(NAT_CHAIN_NAMES))
+    print(f"transitions (from {path}): steps+insertion sites per chain: {listed}; shared {len(shared_steps)}+{len(shared_insertions)}")
+    return TransitionTable(steps, insertions, shared_steps, shared_insertions, "per-chain")
+
+
+def insertion_anchor_is_legal(position: int) -> bool:
+    """decode.rs `insertion_anchor_is_legal`: inside a CDR only its third residue anchors a run."""
+    return position in CDR_INSERTION_STARTS or not any(start <= position <= end for start, end in CDR_RANGES)
+
+
+class Lattice(nn.Module):
+    """The Viterbi's lattice of src/nat/decode.rs, as sums for the loss and as the read-off.
+
+    A path labels every residue with SKIP, an IMGT position or the insertion token; its
+    state is the last position it wrote. Its score is the sum of its labels' emissions
+    (log-softmax rows) and of its transitions:
+
+      a position q > state   the table's score for (state, q), at least the floor;
+                             an unlisted forward step scores the floor
+      the insertion token    the table's score at `state`, the floor where the table has
+                             none; impossible before any position or at an illegal anchor
+      SKIP                   free before numbering starts, -SKIP_BREAK_PENALTY after
+
+    `log_partition` sums every path and `gold_score` scores the teacher's, so their
+    difference is the negative log-likelihood of the teacher's whole labelling;
+    `viterbi` is the best path, the labels the Rust side reads off.
+    """
+
+    def __init__(self, table: TransitionTable, learn: bool) -> None:
+        super().__init__()
+        chains = len(NAT_CHAIN_NAMES)
+        width = max(1, max(len(steps) for steps in table.steps))
+        step_from = torch.zeros(chains, width, dtype=torch.long)
+        step_to = torch.zeros(chains, width, dtype=torch.long)
+        step_score = torch.full((chains, width), NEG)
+        step_listed = torch.zeros(chains, width, dtype=torch.bool)
+        self.floor = math.log(TRANSITION_FLOOR)
+        insertion_score = torch.full((chains, STATES), self.floor)
+        insertion_listed = torch.zeros(chains, STATES, dtype=torch.bool)
+        for chain in range(chains):
+            for index, ((state, position), score) in enumerate(sorted(table.steps[chain].items())):
+                step_from[chain, index], step_to[chain, index] = state, position
+                step_score[chain, index], step_listed[chain, index] = score, True
+            for state, score in table.insertions[chain].items():
+                insertion_score[chain, state], insertion_listed[chain, state] = score, True
+        self.table = table
+        self.learn = learn
+        self.register_buffer("step_from", step_from)
+        self.register_buffer("step_to", step_to)
+        self.register_buffer("step_listed", step_listed)
+        self.register_buffer("insertion_listed", insertion_listed)
+        self.register_buffer(
+            "insertion_legal",
+            torch.tensor([state > 0 and insertion_anchor_is_legal(state) for state in range(STATES)]),
+        )
+        self.register_buffer("skip_score", torch.tensor([0.0] + [-SKIP_BREAK_PENALTY] * (STATES - 1)))
+        # forward[state, position]: only a strictly larger position may follow a state
+        self.register_buffer("forward_mask", torch.ones(STATES, STATES, dtype=torch.bool).triu(1))
+        if learn:
+            self.step_score = nn.Parameter(step_score)
+            self.insertion_score = nn.Parameter(insertion_score)
+        else:
+            self.register_buffer("step_score", step_score)
+            self.register_buffer("insertion_score", insertion_score)
+
+    def effective(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The scores the lattice uses: the dense step table [chains, state, position],
+        the insertion scores [chains, state], and per listed step the log of what it
+        adds over the floor (the sums count the floor once for every forward step)."""
+        chains = self.step_score.shape[0]
+        listed = torch.where(self.step_listed, self.step_score.clamp(min=self.floor), self.step_score.new_tensor(NEG))
+        dense = self.step_score.new_full((STATES, STATES), self.floor).masked_fill(~self.forward_mask, NEG)
+        dense = dense.expand(chains, STATES, STATES).reshape(chains, -1)
+        index = self.step_from * STATES + self.step_to
+        dense = dense.scatter(1, index, torch.where(self.step_listed, listed, dense.gather(1, index)))
+        insertion = torch.where(self.insertion_legal[None, :], self.insertion_score, self.insertion_score.new_tensor(NEG))
+        above = listed - self.floor
+        excess = torch.where(
+            self.step_listed & (above > 1e-6),
+            self.floor + torch.log(torch.expm1(above.clamp(min=1e-6))),
+            above.new_tensor(NEG),
+        )
+        return dense.view(chains, STATES, STATES), insertion, excess
+
+    def log_partition(self, emissions: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor) -> torch.Tensor:
+        """log of the summed exp-scores of every path, per sequence (the forward algorithm).
+
+        `emissions` is [batch, residues, OUTPUT_VOCAB], log-softmax rows of the residue
+        rows only. The step into a position sums over every smaller state: the floor for
+        all of them through a running log-sum, plus what the listed steps add over it.
+        """
+        _, insertion, excess = self.effective()
+        step_from, step_to, excess = self.step_from[chains], self.step_to[chains], excess[chains]
+        insertion = insertion[chains]
+        positions = emissions[:, :, POSITION_MIN : POSITION_MAX + 1]
+        skip, insert = emissions[:, :, SKIP], emissions[:, :, INSERTION]
+        alpha = emissions.new_full((emissions.shape[0], STATES), NEG)
+        alpha[:, 0] = 0.0
+        for row in range(emissions.shape[1]):
+            floor_term = torch.logcumsumexp(alpha, dim=1)[:, :-1] + self.floor
+            contribution = alpha.gather(1, step_from) + excess
+            peak = torch.full_like(alpha, NEG).scatter_reduce(1, step_to, contribution, "amax", include_self=True).detach()
+            total = torch.exp(NEG - peak).scatter_add(1, step_to, torch.exp(contribution - peak.gather(1, step_to)))
+            arrive = torch.logaddexp(floor_term, (peak + torch.log(total))[:, 1:])
+            stay = torch.logaddexp(alpha + self.skip_score + skip[:, row, None], alpha + insertion + insert[:, row, None])
+            moved = torch.cat([stay[:, :1], torch.logaddexp(positions[:, row] + arrive, stay[:, 1:])], dim=1).clamp(min=NEG)
+            alpha = torch.where((row < lengths)[:, None], moved, alpha)
+        return torch.logsumexp(alpha, dim=1)
+
+    def gold_score(
+        self, emissions: torch.Tensor, labels: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor
+    ) -> torch.Tensor:
+        """The score of the path `labels` spells, per sequence; below NEG / 2 when the
+        labels are not a path of the lattice (a repeated or decreasing position, an
+        insertion with no legal anchor)."""
+        dense, insertion, _ = self.effective()
+        rows = torch.arange(emissions.shape[1], device=emissions.device)
+        active = rows[None, :] < lengths[:, None]
+        is_position = (labels >= POSITION_MIN) & (labels <= POSITION_MAX) & active
+        position = torch.where(is_position, labels - 3, torch.zeros_like(labels))
+        # The state before a row is the largest position written before it: on a path
+        # the positions only rise, and where they do not, the step below is impossible.
+        state = F.pad(position.cummax(dim=1).values, (1, 0))[:, :-1]
+        chain = chains[:, None].expand_as(labels)
+        transition = torch.where(
+            is_position,
+            dense[chain, state, position],
+            torch.where(labels == INSERTION, insertion[chain, state], self.skip_score[state]),
+        )
+        emission = emissions.gather(2, labels[:, :, None]).squeeze(2)
+        return torch.where(active, transition + emission, emission.new_zeros(())).sum(dim=1)
+
+    @torch.no_grad()
+    def viterbi(self, emissions: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor) -> torch.Tensor:
+        """The best path's labels, [batch, residues]; PAD past each sequence's end."""
+        dense, insertion, _ = self.effective()
+        dense, insertion = dense[chains], insertion[chains]
+        batch, residues, _ = emissions.shape
+        states = torch.arange(STATES, device=emissions.device).expand(batch, STATES)
+        position_labels = states + 3
+        alpha = emissions.new_full((batch, STATES), NEG)
+        alpha[:, 0] = 0.0
+        chosen_labels, chosen_previous = [], []
+        for row in range(residues):
+            arrive, previous = (alpha[:, :, None] + dense).max(dim=1)
+            best = arrive + F.pad(emissions[:, row, POSITION_MIN : POSITION_MAX + 1], (1, 0), value=NEG)
+            label = position_labels.clone()
+            skip = alpha + self.skip_score + emissions[:, row, SKIP, None]
+            take = skip > best
+            best, label, previous = torch.where(take, skip, best), label.masked_fill(take, SKIP), torch.where(take, states, previous)
+            insert = alpha + insertion + emissions[:, row, INSERTION, None]
+            take = insert > best
+            best, label, previous = torch.where(take, insert, best), label.masked_fill(take, INSERTION), torch.where(take, states, previous)
+            active = (row < lengths)[:, None]
+            alpha = torch.where(active, best.clamp(min=NEG), alpha)
+            chosen_labels.append(torch.where(active, label, torch.full_like(label, PAD)))
+            chosen_previous.append(torch.where(active, previous, states))
+        state = alpha.argmax(dim=1)
+        labels = torch.full((batch, residues), PAD, dtype=torch.long, device=emissions.device)
+        for row in range(residues - 1, -1, -1):
+            labels[:, row] = chosen_labels[row].gather(1, state[:, None]).squeeze(1)
+            state = chosen_previous[row].gather(1, state[:, None]).squeeze(1)
+        return labels
+
+    def export(self) -> dict:
+        """The table as the checkpoint manifest carries it, and as decode.rs reads it:
+        per chain `step` rows [state, position, score] and `insertion` rows [state, score]."""
+
+        def rows(steps: dict[tuple[int, int], float], insertions: dict[int, float]) -> dict:
+            return {
+                "step": [[state, position, round(score, 4)] for (state, position), score in sorted(steps.items())],
+                "insertion": [[state, round(score, 4)] for state, score in sorted(insertions.items())],
+            }
+
+        tables = {"shared": rows(self.table.shared_steps, self.table.shared_insertions)}
+        if self.table.mode == "per-chain" or self.learn:
+            step_score = self.step_score.detach().cpu()
+            insertion_score = self.insertion_score.detach().cpu()
+            for chain, name in enumerate(NAT_CHAIN_NAMES):
+                steps = {
+                    (int(self.step_from[chain, index]), int(self.step_to[chain, index])): float(step_score[chain, index])
+                    for index in range(step_score.shape[1])
+                    if bool(self.step_listed[chain, index])
+                }
+                insertions = {
+                    state: float(insertion_score[chain, state])
+                    for state in range(STATES)
+                    if bool(self.insertion_listed[chain, state])
+                }
+                tables[name] = rows(steps, insertions)
+        return {
+            "mode": self.table.mode,
+            "learned": self.learn,
+            "floor": round(self.floor, 4),
+            "kappa": TRANSITION_KAPPA,
+            "skip_break_penalty": SKIP_BREAK_PENALTY,
+            "tables": tables,
+        }
+
+
+def self_check_lattice() -> None:
+    """The lattice's sums and read-off against plain enumeration, before anything trains.
+
+    A four-residue sequence whose emissions allow ten labels has 10,000 labellings;
+    scoring each with the rules written out in Python gives the partition sum, the best
+    path and any path's score, which the batched tensor code must reproduce.
+    """
+    generator = torch.Generator().manual_seed(0)
+    table = TransitionTable(
+        steps=[{(0, 1): -0.2, (0, 2): -1.8, (1, 2): -0.01, (2, 3): -0.3, (2, 5): -1.4, (3, 5): -0.05,
+                (5, 32): -2.0, (32, 33): -0.7, (111, 112): -0.4, (1, 111): -30.0}] * len(NAT_CHAIN_NAMES),
+        insertions=[{32: -0.9, 111: -0.2}] * len(NAT_CHAIN_NAMES),
+        shared_steps={}, shared_insertions={}, mode="per-chain",
+    )
+    lattice = Lattice(table, learn=False)
+    allowed = [SKIP, INSERTION] + [position + 3 for position in (1, 2, 3, 5, 32, 33, 111, 112)]
+    residues = 4
+    emissions = torch.full((1, residues, OUTPUT_VOCAB), NEG)
+    emissions[0, :, allowed] = torch.randn(residues, len(allowed), generator=generator) * 2.0
+    floor = math.log(TRANSITION_FLOOR)
+
+    def path_score(labels: tuple[int, ...]) -> float | None:
+        state, score = 0, 0.0
+        for row, label in enumerate(labels):
+            score += float(emissions[0, row, label])
+            if label == SKIP:
+                score -= SKIP_BREAK_PENALTY if state else 0.0
+            elif label == INSERTION:
+                if not state or not insertion_anchor_is_legal(state):
+                    return None
+                score += table.insertions[0].get(state, floor)
+            else:
+                position = label - 3
+                if position <= state:
+                    return None
+                score += max(floor, table.steps[0].get((state, position), floor))
+                state = position
+        return score
+
+    import itertools
+
+    scored = [(path_score(labels), labels) for labels in itertools.product(allowed, repeat=residues)]
+    valid = [(score, labels) for score, labels in scored if score is not None]
+    peak = max(score for score, _ in valid)
+    expected_partition = peak + math.log(sum(math.exp(score - peak) for score, _ in valid))
+    expected_best = max(valid)[1]
+    lengths, chains = torch.tensor([residues]), torch.tensor([0])
+    partition = float(lattice.log_partition(emissions, lengths, chains))
+    best = tuple(lattice.viterbi(emissions, lengths, chains)[0].tolist())
+    sample_score, sample = valid[len(valid) // 3]
+    gold = float(lattice.gold_score(emissions, torch.tensor([sample]), lengths, chains))
+    invalid = next(labels for score, labels in scored if score is None)
+    rejected = float(lattice.gold_score(emissions, torch.tensor([invalid]), lengths, chains))
+    report = (
+        f"lattice self-check: log-partition {partition:.4f} (enumerated {expected_partition:.4f}), "
+        f"path score {gold:.4f} ({sample_score:.4f}), best path {'matches' if best == expected_best else 'differs'}"
+    )
+    if (
+        abs(partition - expected_partition) > 1e-3
+        or abs(gold - sample_score) > 1e-3
+        or best != expected_best
+        or rejected > NEG / 2
+    ):
+        fail(report + " - the lattice does not match the enumeration")
+    print(report)
 
 
 # ### Training and evaluation
@@ -935,8 +1442,14 @@ def has_monotonic_violation(labels: list[int]) -> bool:
     return False
 
 
-def evaluate(model: NativeModel, rows: list[Row], batch_size: int) -> dict[str, float]:
+def evaluate(
+    model: NativeModel, rows: list[Row], batch_size: int, lattice: "Lattice | None" = None
+) -> dict[str, float]:
     """Argmax metrics on the clean rows: per-position, the slots, and monotonicity.
+
+    With a lattice, the same rows are also read off with its Viterbi, the way the Rust
+    side reads them: `viterbi_position_accuracy` and `viterbi_full_agreement` are the
+    labels that ship, where the argmax metrics are the head's rows on their own.
 
     The span metrics measure what the shipping path actually does: its walk breaks
     at the first internal SKIP, so `skip_breaks` (a predicted SKIP at a numbered row
@@ -947,12 +1460,23 @@ def evaluate(model: NativeModel, rows: list[Row], batch_size: int) -> dict[str, 
     device = next(model.parameters()).device
     positions = correct = chains = species = full = violations = sequences = 0
     breaks = insertion_rows = insertion_hits = span_ends = 0
+    viterbi_correct = viterbi_full = 0
     with torch.inference_mode():
         for start in range(0, len(rows), batch_size):
             indices = list(range(start, min(start + batch_size, len(rows))))
-            ids, targets, _, residue_mask = build_batch(rows, indices, None, False)
+            ids, targets, _, residue_mask, chain_index = build_batch(rows, indices, None, False)
             ids, targets, residue_mask = ids.to(device), targets.to(device), residue_mask.to(device)
-            predicted = model(ids, pad_mask=ids == PAD).argmax(dim=-1)
+            logits = model(ids, pad_mask=ids == PAD)
+            predicted = logits.argmax(dim=-1)
+            if lattice is not None:
+                lengths = residue_mask.sum(dim=1)
+                width = int(lengths.max())
+                decoded = lattice.viterbi(
+                    F.log_softmax(logits[:, 1 : width + 1], dim=-1), lengths, chain_index.to(device)
+                )
+                wrong = (decoded != targets[:, 1 : width + 1]) & residue_mask[:, 1 : width + 1]
+                viterbi_correct += int(lengths.sum()) - int(wrong.sum())
+                viterbi_full += int((~wrong.any(dim=1)).sum())
             hits = (predicted == targets) & residue_mask
             positions += int(residue_mask.sum())
             correct += int(hits.sum())
@@ -993,7 +1517,7 @@ def evaluate(model: NativeModel, rows: list[Row], batch_size: int) -> dict[str, 
                         default=0,
                     )
                 )
-    return {
+    metrics = {
         "position_accuracy": correct / positions,
         "chain_accuracy": chains / sequences,
         "species_accuracy": species / sequences,
@@ -1003,6 +1527,10 @@ def evaluate(model: NativeModel, rows: list[Row], batch_size: int) -> dict[str, 
         "insertion_recall": insertion_hits / max(insertion_rows, 1),
         "span_end_match": span_ends / sequences,
     }
+    if lattice is not None:
+        metrics["viterbi_position_accuracy"] = viterbi_correct / positions
+        metrics["viterbi_full_agreement"] = viterbi_full / sequences
+    return metrics
 
 
 def train_model(
@@ -1011,19 +1539,29 @@ def train_model(
     validation: list[Row],
     args: argparse.Namespace,
     rng: np.random.Generator,
+    lattice: "Lattice | None" = None,
 ) -> dict[str, float]:
-    """The training loop: two AdamW groups, warmup-cosine schedule, one eval per epoch."""
+    """The training loop: two AdamW groups, warmup-cosine schedule, one eval per epoch.
+
+    The loss is the per-position cross-entropy, as before, plus, with a lattice, the
+    sequence-level term: the negative log-likelihood of the teacher's whole labelling
+    under the lattice, per residue. A teacher labelling that is not a path of the
+    lattice (rare: an insertion the post-processing would refuse) keeps only its
+    cross-entropy. A learned table trains at the head's rate and without weight decay,
+    which would pull its scores towards 0, a probability of one.
+    """
     device = next(model.parameters()).device
     parameters = [
         (name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad
     ]
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": [p for name, p in parameters if not name.startswith("fc_out")], "lr": args.lr_encoder},
-            {"params": [p for name, p in parameters if name.startswith("fc_out")], "lr": args.lr_head},
-        ],
-        weight_decay=WEIGHT_DECAY,
-    )
+    groups = [
+        {"params": [p for name, p in parameters if not name.startswith("fc_out")], "lr": args.lr_encoder},
+        {"params": [p for name, p in parameters if name.startswith("fc_out")], "lr": args.lr_head},
+    ]
+    table_parameters = list(lattice.parameters()) if lattice is not None else []
+    if table_parameters:
+        groups.append({"params": table_parameters, "lr": args.lr_head, "weight_decay": 0.0})
+    optimizer = torch.optim.AdamW(groups, weight_decay=WEIGHT_DECAY)
     steps_per_epoch = math.ceil(len(training) / args.batch_size)
     total_steps = args.epochs * steps_per_epoch
     scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -1031,15 +1569,16 @@ def train_model(
     )
     log_every = max(1, steps_per_epoch // 25)
     print(f"training: {total_steps} steps ({steps_per_epoch} per epoch), warmup {WARMUP_STEPS} steps")
-    print("epoch  position  chain  species  full    breaks  ins-recall  span-end")
+    print("epoch  position  chain  species  full    breaks  ins-recall  span-end" + ("  viterbi-position  viterbi-full" if lattice is not None else ""))
     final: dict[str, float] = {}
     step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         order = rng.permutation(len(training)).tolist()
         losses: list[float] = []
+        off_lattice = 0
         for start in range(0, len(order), args.batch_size):
-            ids, targets, weights, _ = build_batch(
+            ids, targets, weights, residue_mask, chain_index = build_batch(
                 training,
                 order[start : start + args.batch_size],
                 rng,
@@ -1056,17 +1595,35 @@ def train_model(
             per_position = F.cross_entropy(
                 logits.transpose(1, 2), targets, label_smoothing=LABEL_SMOOTHING, reduction="none"
             )
-            loss = (per_position * weights).sum() / weights.sum().clamp(min=1e-6)
+            if lattice is None:
+                loss = (per_position * weights).sum() / weights.sum().clamp(min=1e-6)
+            else:
+                residue_mask, chain_index = residue_mask.to(device), chain_index.to(device)
+                # The slots keep their weight; --ce-weight scales the residue rows only.
+                scaled = torch.where(residue_mask, weights * args.ce_weight, weights)
+                loss = (per_position * scaled).sum() / weights.sum().clamp(min=1e-6)
+                lengths = residue_mask.sum(dim=1)
+                width = int(lengths.max())
+                emissions = F.log_softmax(logits[:, 1 : width + 1], dim=-1)
+                gold = lattice.gold_score(emissions, targets[:, 1 : width + 1], lengths, chain_index)
+                on_lattice = gold > NEG / 2
+                off_lattice += int((~on_lattice).sum())
+                if on_lattice.any() and args.crf_weight:
+                    partition = lattice.log_partition(emissions, lengths, chain_index)
+                    sequence_loss = (partition - gold)[on_lattice].sum() / lengths[on_lattice].sum()
+                    loss = loss + args.crf_weight * sequence_loss
             optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_([parameter for _, parameter in parameters], GRAD_CLIP)
+            nn.utils.clip_grad_norm_(
+                [parameter for _, parameter in parameters] + table_parameters, GRAD_CLIP
+            )
             optimizer.step()
             scheduler.step()
             step += 1
             losses.append(loss.item())
             if step % log_every == 0 or start + args.batch_size >= len(order):
                 print(f"epoch {epoch} step {step}/{total_steps} loss {loss.item():.4f}")
-        metrics = evaluate(model, validation, args.batch_size)
+        metrics = evaluate(model, validation, args.batch_size, lattice)
         metrics["train_loss"] = sum(losses) / len(losses)
         final = metrics
         print(
@@ -1074,9 +1631,16 @@ def train_model(
             f"{metrics['chain_accuracy']:.3f}  {metrics['species_accuracy']:.3f}   "
             f"{metrics['full_agreement']:.3f}  {metrics['skip_break_rate']:.3f}  "
             f"{metrics['insertion_recall']:.3f}      {metrics['span_end_match']:.3f}"
+            + (
+                f"     {metrics['viterbi_position_accuracy']:.4f}            {metrics['viterbi_full_agreement']:.3f}"
+                if lattice is not None
+                else ""
+            )
         )
+        if off_lattice:
+            print(f"epoch {epoch}: {off_lattice} training rows were not paths of the lattice (cross-entropy only)")
         if args.checkpoint_every and epoch % args.checkpoint_every == 0:
-            export(model, args.out_dir / f"epoch-{epoch:02d}", metrics, args, epoch=epoch)
+            export(model, args.out_dir / f"epoch-{epoch:02d}", metrics, args, epoch=epoch, lattice=lattice)
     return final
 
 
@@ -1089,8 +1653,12 @@ def export(
     metrics: dict,
     args: argparse.Namespace,
     epoch: int | None = None,
+    lattice: "Lattice | None" = None,
 ) -> None:
     """Write the NAT checkpoint in the blob format the Rust side embeds, then verify it.
+
+    The transition table is not part of the blob: it goes into the manifest, under
+    `transitions`, in the rows src/nat/decode.rs reads.
 
     The blob order is the state dict's, which the module declares to match the stub
     manifest's: the embeddings, then per layer the two norms, the attention and the
@@ -1098,12 +1666,14 @@ def export(
     is present, so a layout drift fails here and not on the Rust side.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    layers = len(model.encoder.layers)
+    stem = nat_stem(layers)
     state = model.state_dict()
     tensors = [(name, tuple(tensor.shape)) for name, tensor in state.items()]
     parameter_count = sum(math.prod(shape) for _, shape in tensors)
 
-    stub = REPO_ROOT / "resources" / "nat" / f"{NAT_STEM}.json"
-    if stub.is_file() and stub.resolve() != (out_dir / f"{NAT_STEM}.json").resolve():
+    stub = REPO_ROOT / "resources" / "nat" / f"{stem}.json"
+    if stub.is_file() and stub.resolve() != (out_dir / f"{stem}.json").resolve():
         expected = json.loads(stub.read_text())
         expected_tensors = [(entry["name"], tuple(entry["shape"])) for entry in expected["tensors"]]
         if expected_tensors != tensors:
@@ -1111,7 +1681,7 @@ def export(
         if expected["parameter_count"] != parameter_count:
             fail(f"the export holds {parameter_count} parameters, the stub says {expected['parameter_count']}")
 
-    f32_path = out_dir / f"{NAT_STEM}.f32"
+    f32_path = out_dir / f"{stem}.f32"
     with f32_path.open("wb") as blob:
         for name, _ in tensors:
             # Off the training device first: numpy reads host memory only.
@@ -1119,18 +1689,24 @@ def export(
             blob.write(data.view(-1).numpy().astype("<f4").tobytes())
     manifest = {
         "kind": "nat",
-        "layers": LAYERS,
+        "layers": layers,
         "parameter_count": parameter_count,
         "source": "scripts/train_nat.py on data/antigen_receptors_sample.parquet",
         "tensors": [{"name": name, "shape": list(shape)} for name, shape in tensors],
     }
-    json_path = out_dir / f"{NAT_STEM}.json"
+    if lattice is not None:
+        manifest["transitions"] = lattice.export()
+    json_path = out_dir / f"{stem}.json"
     json_path.write_text(json.dumps(manifest, indent=2) + "\n")
     torch.save(
         {
             "state_dict": state,
             "config": {
-                "layers": LAYERS,
+                "layers": layers,
+                "transitions": args.transitions,
+                "learn_transitions": args.learn_transitions,
+                "crf_weight": args.crf_weight,
+                "ce_weight": args.ce_weight,
                 "hidden": HIDDEN,
                 "heads": HEADS,
                 "ff": FF,
@@ -1144,8 +1720,9 @@ def export(
             },
             "epoch": epoch if epoch is not None else args.epochs,
             "metrics": metrics,
+            "lattice": lattice.state_dict() if lattice is not None else None,
         },
-        out_dir / f"{NAT_STEM}.pt",
+        out_dir / f"{stem}.pt",
     )
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
 
@@ -1159,7 +1736,7 @@ def export(
         )
     print(f"exported {json_path} ({len(tensors)} tensors, {parameter_count} parameters)")
     print(f"exported {f32_path} ({f32_path.stat().st_size} bytes)")
-    print(f"exported {out_dir / (NAT_STEM + '.pt')} and {out_dir / 'metrics.json'}")
+    print(f"exported {out_dir / (stem + '.pt')} and {out_dir / 'metrics.json'}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -1257,6 +1834,50 @@ def parse_args() -> argparse.Namespace:
         "labeling decode and the NAT's training run there; a GPU labels an order of "
         "magnitude faster, since the decode's cost is its sequential depth.",
     )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        default=DEFAULT_LAYERS,
+        help=f"encoder layers (default {DEFAULT_LAYERS}). One encoder pass costs about the same "
+        "per layer, so depth is paid for in inference time; the first checkpoint had 2",
+    )
+    parser.add_argument(
+        "--transitions",
+        choices=["per-chain", "shared", "none"],
+        default="per-chain",
+        help="the transition table of the Viterbi and of the sequence-level loss term: one "
+        "table per chain (shrunk towards their average), one shared table for every chain, "
+        "or none (no table, cross-entropy only: the recipe before the table existed)",
+    )
+    parser.add_argument(
+        "--crf-weight",
+        type=float,
+        default=1.0,
+        help="weight of the sequence-level term, the teacher labelling's negative "
+        "log-likelihood under the Viterbi's lattice, per residue (default 1.0)",
+    )
+    parser.add_argument(
+        "--ce-weight",
+        type=float,
+        default=1.0,
+        help="weight of the per-residue cross-entropy when the sequence-level term is on "
+        "(default 1.0). It keeps the head's rows calibrated, which the confidence score "
+        "reads; the chain and species slots always train at 1",
+    )
+    parser.add_argument(
+        "--learn-transitions",
+        action="store_true",
+        help="fine-tune the listed scores of the transition table with the model instead of "
+        "keeping the counted values (unlisted steps stay at the floor)",
+    )
+    parser.add_argument(
+        "--transitions-file",
+        type=Path,
+        default=None,
+        help="use this transition table (extract_transition_table.py's JSON, from reference "
+        "numberings) instead of counting one from the teacher's labels; --transitions "
+        "none still switches the table off",
+    )
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "resources" / "nat")
     return parser.parse_args()
 
@@ -1308,11 +1929,25 @@ def main() -> None:
     rows = load_corpus(args.data)
     rows = subsample(rows, args.max_sequences, rng)
     # The NAT's init is drawn before any teacher loads, so it depends on the seed only.
-    model = NativeModel().to(DEVICE)
+    model = NativeModel(args.layers).to(DEVICE)
     if args.init is not None:
+        # A checkpoint with fewer layers warm-starts the layers it has; the rest keep
+        # their seeded init.
         checkpoint = torch.load(args.init, map_location=DEVICE, weights_only=False)
-        model.load_state_dict(checkpoint["state_dict"])
-        print(f"warm-started the weights from {args.init}")
+        own = model.state_dict()
+        usable = {
+            name: tensor
+            for name, tensor in checkpoint["state_dict"].items()
+            if name in own and tensor.shape == own[name].shape
+        }
+        if not usable:
+            fail(f"{args.init} shares no tensor with a {args.layers}-layer model")
+        model.load_state_dict(usable, strict=False)
+        fresh = sorted({name.split(".")[2] for name in own if name not in usable and name.startswith("encoder.layers.")})
+        print(
+            f"warm-started {len(usable)}/{len(own)} tensors from {args.init}"
+            + (f"; encoder layers {', '.join(fresh)} start from the seeded init" if fresh else "")
+        )
     print(f"device: {DEVICE}")
     self_check_teachers()
     rows = label_corpus(rows, args.label_cache)
@@ -1324,7 +1959,21 @@ def main() -> None:
     if args.dump_val:
         dump_val(validation, args.dump_val)
         return
-    metrics = train_model(model, training, validation, args, rng)
+    lattice = None
+    if args.transitions != "none":
+        self_check_lattice()
+        # Its own generator: counting the table must not shift the training's draws.
+        if args.transitions_file is not None:
+            table = load_transition_table(args.transitions_file)
+        else:
+            table = count_transitions(
+                training,
+                args.transitions,
+                np.random.default_rng([args.seed, 1]),
+                None if args.no_augment else (args.max_flank, args.truncation_3p_rate, args.extra_flank_rate),
+            )
+        lattice = Lattice(table, args.learn_transitions).to(DEVICE)
+    metrics = train_model(model, training, validation, args, rng, lattice)
     metrics.update(
         {
             "epochs": args.epochs,
@@ -1334,9 +1983,12 @@ def main() -> None:
             "validation_sequences": len(validation),
             "teacher_stems": sorted({TEACHER_STEMS[row.chain] for row in rows}),
             "augmented": not args.no_augment,
+            "layers": args.layers,
+            "transitions": args.transitions,
+            "learn_transitions": args.learn_transitions,
         }
     )
-    export(model, args.out_dir, metrics, args)
+    export(model, args.out_dir, metrics, args, lattice=lattice)
 
 
 if __name__ == "__main__":
