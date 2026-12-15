@@ -430,9 +430,29 @@ impl Annotator {
                 configured: self.chains.clone(),
             });
         }
+        // The `nat` model's logits are not on the scale the alignment's confidence is, and a model
+        // score is not comparable with it, so its numbering is scored against the chain's
+        // consensus the way an alignment is: one confidence for both methods. The other model
+        // methods report their model's score, as ANARCII does.
+        let confidence = if method == Method::Nat {
+            let matrix = self
+                .matrices
+                .iter()
+                .find(|(chain, _)| *chain == numbering.chain)
+                .map(|(_, matrix)| matrix);
+            match matrix {
+                Some(matrix) => matrix.numbering_confidence(
+                    &residues.as_bytes()[numbering.query_start..],
+                    &numbering.states,
+                ),
+                None => 0.0,
+            }
+        } else {
+            (numbering.score / SCORE_SCALE).clamp(0.0, 1.0)
+        };
         Ok(Domain::from_states(
             numbering.chain,
-            (numbering.score / SCORE_SCALE).clamp(0.0, 1.0),
+            confidence,
             part.start + numbering.query_start,
             part.start + numbering.query_end,
             numbering.states,
