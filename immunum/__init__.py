@@ -228,6 +228,13 @@ class Annotator:
             ``"anarcii_antibody"`` and ``"burn_antibody"``. The model methods need a build
             with the ``anarcii`` feature and number only their checkpoint's chains:
             antibody (IGH, IGK, IGL), TCR (TRA, TRB, TRG, TRD) or heavy (IGH) for VNAR.
+            The single-pass ``"nat"`` model numbers every chain in one pass and picks where it
+            runs: ``"nat"`` uses the GPU (CUDA, Metal, ROCm or Vulkan, whichever the build has
+            and Burn finds first) from plain Python when one is present and the CPU otherwise,
+            and the CPU inside a Polars expression, where the rows already run on every core.
+            ``"nat:cpu"`` forces the CPU and ``"nat:gpu"`` forces the GPU; the latter raises
+            ``immunum.Error`` with ``kind`` ``"device_unavailable"`` when there is none, before
+            any sequence is numbered.
             They read at most 200 residues: a longer sequence gets ``error_kind``
             ``"sequence_too_long"``. Their confidence is the model's score divided by 30,
             at most 1.
@@ -239,7 +246,8 @@ class Annotator:
             ``"unsupported_chain"`` (a non-IMGT scheme for TCR chains),
             ``"unsupported_method_chain"`` (a method that uses the model, for TCR
             chains), ``"method_unavailable"`` (a method that uses the model, in a build
-            without the feature) or ``"invalid_min_confidence"``.
+            without the feature), ``"device_unavailable"`` (``"nat:gpu"`` with no usable GPU)
+            or ``"invalid_min_confidence"``.
     """
 
     def __init__(

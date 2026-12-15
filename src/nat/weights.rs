@@ -37,10 +37,110 @@ const NAT: Checkpoint = Checkpoint {
     layers: 4,
 };
 
-/// The device the model runs on: Burn's `flex` CPU backend, the same device the
-/// ANARCII backend runs on.
+/// Where the model runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NatDevice {
+    /// Burn's `flex` CPU backend with its SIMD kernels, the device the ANARCII backend runs on.
+    #[default]
+    Cpu,
+    /// The first GPU backend this build has, in Burn's own order: CUDA, Metal, ROCm, Vulkan.
+    Gpu,
+}
+
+/// Whether this build has any GPU backend at all.
+pub(crate) const GPU_COMPILED: bool = cfg!(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+));
+
+/// The CPU device.
 pub(crate) fn device() -> Device {
     crate::anarcii::weights::device()
+}
+
+/// The GPU device: CUDA when the build has it, otherwise whichever of Metal, ROCm and Vulkan
+/// Burn's default picks among the compiled ones. Only call this after [`gpu_status`] said yes.
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
+pub(crate) fn gpu_device() -> Device {
+    #[cfg(feature = "cuda")]
+    {
+        Device::cuda(0)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        Device::default()
+    }
+}
+
+#[cfg(not(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+)))]
+pub(crate) fn gpu_device() -> Device {
+    unreachable!("a build without a GPU backend never asks for the GPU device")
+}
+
+/// The device a [`NatDevice`] names.
+pub(crate) fn device_of(which: NatDevice) -> Device {
+    match which {
+        NatDevice::Cpu => device(),
+        NatDevice::Gpu => gpu_device(),
+    }
+}
+
+/// Whether a GPU can run the model here: `Ok` when the build has a GPU backend and a one-line
+/// computation on it works, otherwise the reason it can't. The answer is computed once.
+pub(crate) fn gpu_status() -> &'static Result<(), String> {
+    static STATUS: OnceLock<Result<(), String>> = OnceLock::new();
+    STATUS.get_or_init(probe_gpu)
+}
+
+fn probe_gpu() -> Result<(), String> {
+    use burn::tensor::{Tensor, TensorData};
+
+    if !GPU_COMPILED {
+        return Err(
+            "this build has no GPU backend: rebuild immunum with the `cuda`, `metal`, \
+                    `rocm` or `vulkan` feature"
+                .to_string(),
+        );
+    }
+    // A machine without a usable GPU makes the backend panic while it looks for one: catch
+    // that, and keep its message off stderr, as it is reported as the error instead.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let outcome = std::panic::catch_unwind(|| {
+        let device = gpu_device();
+        let ones = Tensor::<1>::from_data(TensorData::new(vec![1.0f32, 2.0], [2]), &device);
+        let doubled: Vec<f32> = ones
+            .mul_scalar(2.0)
+            .to_data()
+            .try_to_vec()
+            .expect("float32 values");
+        doubled == [2.0, 4.0]
+    });
+    std::panic::set_hook(hook);
+    match outcome {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("the GPU returned a wrong answer to a one-line check".to_string()),
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_string()))
+                .unwrap_or_else(|| "the backend failed to start".to_string());
+            Err(format!("no usable GPU was found ({message})"))
+        }
+    }
 }
 
 /// The transition table embedded in the binary (`scripts/export_transition_table.py`
@@ -52,7 +152,8 @@ pub(crate) fn embedded_transitions() -> &'static [u8] {
 /// The model, filled from the embedded weights.
 pub(crate) fn load(device: &Device) -> NatModel {
     let tensors = Tensors::read(NAT.manifest, NAT.data, NAT.parameters);
-    let layers = usize::try_from(manifest_layers(NAT.manifest)).expect("the layer count is positive");
+    let layers =
+        usize::try_from(manifest_layers(NAT.manifest)).expect("the layer count is positive");
     assert_eq!(
         layers, NAT.layers,
         "the manifest says {layers} layers, the checkpoint constant says {}",
@@ -76,14 +177,20 @@ pub(crate) fn load(device: &Device) -> NatModel {
 fn manifest_layers(manifest: &[u8]) -> i64 {
     let manifest: serde_json::Value =
         serde_json::from_slice(manifest).expect("the weight manifest is not JSON");
-    manifest["layers"].as_i64().expect("the manifest has no `layers`")
+    manifest["layers"]
+        .as_i64()
+        .expect("the manifest has no `layers`")
 }
 
-/// The model of the checkpoint, loaded once per process and reused for every
-/// sequence.
-pub(crate) fn model(device: &Device) -> &'static NatModel {
-    static NAT: OnceLock<NatModel> = OnceLock::new();
-    NAT.get_or_init(|| load(device))
+/// The model of the checkpoint on `which`, loaded once per process and device and reused for
+/// every sequence.
+pub(crate) fn model(which: NatDevice) -> &'static NatModel {
+    static CPU: OnceLock<NatModel> = OnceLock::new();
+    static GPU: OnceLock<NatModel> = OnceLock::new();
+    match which {
+        NatDevice::Cpu => CPU.get_or_init(|| load(&device())),
+        NatDevice::Gpu => GPU.get_or_init(|| load(&gpu_device())),
+    }
 }
 
 #[cfg(test)]
@@ -92,8 +199,7 @@ mod tests {
 
     #[test]
     fn the_checkpoint_manifest_agrees_with_the_module() {
-        let value: serde_json::Value =
-            serde_json::from_slice(NAT.manifest).expect("the manifest");
+        let value: serde_json::Value = serde_json::from_slice(NAT.manifest).expect("the manifest");
         assert_eq!(value["kind"].as_str(), Some("nat"));
         assert_eq!(value["layers"].as_i64(), Some(NAT.layers as i64));
 
@@ -119,8 +225,14 @@ mod tests {
         let device = device();
         let model = load(&device);
         assert_eq!(model.encoder.layers.len(), NAT.layers);
-        assert_eq!(model.encoder.tok_embedding.weight.dims(), [INPUT_VOCAB, HIDDEN]);
-        assert_eq!(model.encoder.pos_embedding.weight.dims(), [MAX_LENGTH, HIDDEN]);
+        assert_eq!(
+            model.encoder.tok_embedding.weight.dims(),
+            [INPUT_VOCAB, HIDDEN]
+        );
+        assert_eq!(
+            model.encoder.pos_embedding.weight.dims(),
+            [MAX_LENGTH, HIDDEN]
+        );
         assert_eq!(model.fc_out.weight.dims(), [HIDDEN, OUTPUT_VOCAB]);
     }
 
@@ -142,9 +254,8 @@ mod tests {
 
     #[test]
     fn the_model_is_loaded_once_per_process() {
-        let device = device();
-        let first = model(&device) as *const NatModel;
-        let second = model(&device) as *const NatModel;
+        let first = model(NatDevice::Cpu) as *const NatModel;
+        let second = model(NatDevice::Cpu) as *const NatModel;
         assert_eq!(first, second);
     }
 }

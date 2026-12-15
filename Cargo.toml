@@ -46,6 +46,11 @@ anarcii = ["dep:burn"]
 # The same models on an NVIDIA GPU (Burn's CUDA backend), for the batched forward pass benchmark
 # `examples/nat_gpu_bench.rs`; needs the CUDA toolkit libraries at run time.
 cuda = ["anarcii", "burn/cuda"]
+# The other GPU backends Burn has: Apple's Metal, AMD's ROCm and Vulkan. `nat:gpu` uses the first of
+# the compiled ones, in Burn's order (CUDA, Metal, ROCm, Vulkan).
+metal = ["anarcii", "burn/metal"]
+rocm = ["anarcii", "burn/rocm"]
+vulkan = ["anarcii", "burn/vulkan"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

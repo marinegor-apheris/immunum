@@ -2,9 +2,9 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
-use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
+use crate::alignment::{AlignBuffer, AlignedPosition, Alignment, align};
 use crate::error::{Error, Result, SequenceError};
-use crate::numbering::{apply_numbering, segment as segment_positions, SEGMENT_NAMES};
+use crate::numbering::{SEGMENT_NAMES, apply_numbering, segment as segment_positions};
 use crate::scoring::ScoringMatrix;
 use crate::types::{Chain, Method, Position, Scheme};
 
@@ -154,6 +154,27 @@ pub struct Annotator {
 }
 
 impl Annotator {
+    /// This annotator as a Polars expression runs it: `nat` there means `nat:cpu`, because the
+    /// rows already run in parallel on the cores and a GPU shared by every thread is slower,
+    /// and an explicit `nat:gpu` is checked again, as an annotator read back from bytes has not
+    /// been through [`Annotator::with_method`] on this machine.
+    #[cfg_attr(not(feature = "polars"), allow(dead_code))]
+    pub(crate) fn for_polars(mut self) -> Result<Self> {
+        if self.method == Method::Nat {
+            self.method = Method::NatCpu;
+        }
+        #[cfg(feature = "anarcii")]
+        if self.method == Method::NatGpu {
+            if let Err(reason) = crate::nat::gpu_status() {
+                return Err(Error::DeviceUnavailable {
+                    method: self.method,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        Ok(self)
+    }
+
     /// An annotator that numbers by alignment, from chains and a scheme.
     pub fn new(chains: &[Chain], scheme: Scheme, min_confidence: Option<f32>) -> Result<Self> {
         Self::with_method(chains, scheme, min_confidence, Method::Alignment)
@@ -187,6 +208,17 @@ impl Annotator {
         #[cfg(not(feature = "anarcii"))]
         if method.uses_model() {
             return Err(Error::MethodUnavailable { method });
+        }
+
+        // An explicit GPU is an error now, before any sequence is numbered, when there is none.
+        #[cfg(feature = "anarcii")]
+        if method == Method::NatGpu {
+            if let Err(reason) = crate::nat::gpu_status() {
+                return Err(Error::DeviceUnavailable {
+                    method,
+                    reason: reason.clone(),
+                });
+            }
         }
 
         let matrices = chains
@@ -375,7 +407,7 @@ impl Annotator {
         part: Range<usize>,
         method: Method,
     ) -> Result<Domain, SequenceError> {
-        use crate::anarcii::{align, number, SCORE_SCALE};
+        use crate::anarcii::{SCORE_SCALE, align, number};
 
         let residues = &sequence[part.clone()];
         let maximum = crate::anarcii::MAX_SEQUENCE_LENGTH;
@@ -392,13 +424,22 @@ impl Annotator {
         // was built with are infilled into its chain call: they become the only chain the
         // model can call, so the model's chain identification complies with the annotator's
         // by construction.
-        let numbering = if method == Method::Nat {
-            use crate::nat::NatOptions;
+        let numbering = if method.is_nat() {
+            use crate::nat::{NatDevice, NatOptions};
+            // `nat` takes the GPU when there is one; this is the plain-Python path, and a
+            // Polars expression has already turned `nat` into `nat:cpu`.
+            let device = match method {
+                Method::NatCpu => NatDevice::Cpu,
+                Method::NatGpu => NatDevice::Gpu,
+                _ if crate::nat::gpu_status().is_ok() => NatDevice::Gpu,
+                _ => NatDevice::Cpu,
+            };
             let numbered = crate::nat::align(
                 residues,
                 &NatOptions {
                     allowed_chains: self.chains.clone(),
                     allowed_species: None,
+                    device,
                 },
             )
             .map_err(|failure| SequenceError::ModelDeclined {
@@ -434,7 +475,7 @@ impl Annotator {
         // score is not comparable with it, so its numbering is scored against the chain's
         // consensus the way an alignment is: one confidence for both methods. The other model
         // methods report their model's score, as ANARCII does.
-        let confidence = if method == Method::Nat {
+        let confidence = if method.is_nat() {
             let matrix = self
                 .matrices
                 .iter()
@@ -655,8 +696,17 @@ impl NumberingResult {
     fn segment_within(&self, sequence: &str, span: Range<usize>) -> SegmentResult {
         let numbered = &sequence[self.query_start..=self.query_end];
         let mut map = segment_positions(&self.positions, numbered, self.scheme, self.chain);
-        let [mut prefix, fr1, cdr1, fr2, cdr2, fr3, cdr3, fr4, mut postfix] =
-            SEGMENT_NAMES.map(|name| map.remove(name).unwrap_or_default());
+        let [
+            mut prefix,
+            fr1,
+            cdr1,
+            fr2,
+            cdr2,
+            fr3,
+            cdr3,
+            fr4,
+            mut postfix,
+        ] = SEGMENT_NAMES.map(|name| map.remove(name).unwrap_or_default());
         prefix.insert_str(0, &sequence[span.start..self.query_start]);
         postfix.push_str(&sequence[self.query_end + 1..span.end]);
 
@@ -810,11 +860,16 @@ mod tests {
     #[cfg(feature = "anarcii")]
     #[test]
     fn the_nat_method_numbers_through_the_annotator_or_refuses_cleanly() {
-        let annotator =
-            Annotator::with_method(&[Chain::IGH, Chain::IGK], Scheme::IMGT, Some(0.0), Method::Nat)
-                .unwrap();
+        let annotator = Annotator::with_method(
+            &[Chain::IGH, Chain::IGK],
+            Scheme::IMGT,
+            Some(0.0),
+            Method::Nat,
+        )
+        .unwrap();
         let sequence = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGLNWVRQAPGQGLEWMGWINT
-            YTNPNYAQGFTGRFVFSLDTSVRTAYLQMYLCLADDSVKTGTGGTQ".replace(['\n', ' '], "");
+            YTNPNYAQGFTGRFVFSLDTSVRTAYLQMYLCLADDSVKTGTGGTQ"
+            .replace(['\n', ' '], "");
         match annotator.number(&sequence) {
             Ok(result) => {
                 assert!(
@@ -850,8 +905,7 @@ mod tests {
         let annotator = Annotator::new(ALL_CHAINS, Scheme::IMGT, None).unwrap();
 
         // Known IGH sequence
-        let sequence =
-            "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
+        let sequence = "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
 
         let result = annotator.number(sequence).unwrap();
 
@@ -868,8 +922,7 @@ mod tests {
     #[test]
     fn test_number_with_single_chain() {
         let annotator = Annotator::new(&[Chain::IGH], Scheme::IMGT, None).unwrap();
-        let sequence =
-            "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
+        let sequence = "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
 
         let result = annotator.number(sequence).unwrap();
         assert_eq!(result.chain, Chain::IGH);
@@ -1317,8 +1370,7 @@ mod tests {
     #[test]
     fn test_segment_igh_sequence() {
         let annotator = Annotator::new(&[Chain::IGH], Scheme::IMGT, None).unwrap();
-        let sequence =
-            "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
+        let sequence = "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
         let segments = annotator.segment(sequence).unwrap();
         assert_eq!(segments.fr1, "QVQLVQSGAEVKRPGSSVTVSCKAS");
         assert_eq!(segments.cdr1, "GGSFSTYA");
@@ -1383,12 +1435,30 @@ mod tests {
     /// Kabat `deletion_order` tables were one entry short of that and sliced out of bounds, so these
     /// panicked at `numbering.rs:175` under Kabat while numbering fine under IMGT.
     const TRUNCATED_VHH_READS: &[(&str, &str)] = &[
-        ("CDR1", "GWFRQAPGKEREGGAYIYTSDGIARYSDSVKGRFTISVDGVKKILFLQMNELKAEDTATYYCASTGRSNDCGPAQKLLLHSARGGRDFGIWGQGTQVTVS"),
-        ("CDR3", "QLVESGGGLVQPGGSLRLSCAATGFTFSNNWMHWVRQAPGKGLEWVASISRSGGNTDYADSVKGRFTISRDNAKNTLYLHLNSLKPEDTAMYYCTNWGQGTQVTVS"),
-        ("CDR1", "GWFRQAPGKEREGVAFISSEGAPTYADSVQGRFTISRNVLPERLSLQMTRLKAEDTAMYYCALDPSWDGRRIVLHGTFAAWECPREERQAFGVWGLGTQVTVS"),
-        ("CDR3", "QLVESGGGLVQPGGSLRLSCAASGLTFSSHAMSWVRQAPGKGLEWVSGITGGGTSYYADPVKGRFTISRDNAKNSVYLQLNSLKAEDSAMYYCAKWGQGTQVTVS"),
-        ("CDR1", "TWVRQAPGKGLEWVSTINSGGDSTYYADSVKGRFTISQDSAKNILYLQMRSLKPEDTAMYYCAARSVGWCPLFEHWLGKRAYTPGGYFANWGQGTQVTVS"),
-        ("CDR1", "GWFRQAPGKEREGVAVIHKNIYVASNTPGAVFYADSVKGRFTISRDSAKNTLYLQMNSLKPEDAAMYSCAADSRYASCGWLLDRFRDFAYRGQGTQVTVS"),
+        (
+            "CDR1",
+            "GWFRQAPGKEREGGAYIYTSDGIARYSDSVKGRFTISVDGVKKILFLQMNELKAEDTATYYCASTGRSNDCGPAQKLLLHSARGGRDFGIWGQGTQVTVS",
+        ),
+        (
+            "CDR3",
+            "QLVESGGGLVQPGGSLRLSCAATGFTFSNNWMHWVRQAPGKGLEWVASISRSGGNTDYADSVKGRFTISRDNAKNTLYLHLNSLKPEDTAMYYCTNWGQGTQVTVS",
+        ),
+        (
+            "CDR1",
+            "GWFRQAPGKEREGVAFISSEGAPTYADSVQGRFTISRNVLPERLSLQMTRLKAEDTAMYYCALDPSWDGRRIVLHGTFAAWECPREERQAFGVWGLGTQVTVS",
+        ),
+        (
+            "CDR3",
+            "QLVESGGGLVQPGGSLRLSCAASGLTFSSHAMSWVRQAPGKGLEWVSGITGGGTSYYADPVKGRFTISRDNAKNSVYLQLNSLKAEDSAMYYCAKWGQGTQVTVS",
+        ),
+        (
+            "CDR1",
+            "TWVRQAPGKGLEWVSTINSGGDSTYYADSVKGRFTISQDSAKNILYLQMRSLKPEDTAMYYCAARSVGWCPLFEHWLGKRAYTPGGYFANWGQGTQVTVS",
+        ),
+        (
+            "CDR1",
+            "GWFRQAPGKEREGVAVIHKNIYVASNTPGAVFYADSVKGRFTISRDSAKNTLYLQMNSLKPEDAAMYSCAADSRYASCGWLLDRFRDFAYRGQGTQVTVS",
+        ),
     ];
 
     #[test]
@@ -1432,7 +1502,9 @@ mod tests {
     #[test]
     fn a_variable_cdr2_residue_keeps_fr2_whole() {
         for residue in ["I", "N", "H", "Q", "W", "G"] {
-            let sequence = format!("QVQLKESGPGLVAPSQSLSITCTVSGFSLTSYGVHWVRQPPGKGLEWLVV{residue}WAGGSTNYNSALMSRLSISKDNSKSQVFLKMNSLQTDDTAMYYCARDRGYYAMDYWGQGTSVTVSS");
+            let sequence = format!(
+                "QVQLKESGPGLVAPSQSLSITCTVSGFSLTSYGVHWVRQPPGKGLEWLVV{residue}WAGGSTNYNSALMSRLSISKDNSKSQVFLKMNSLQTDDTAMYYCARDRGYYAMDYWGQGTSVTVSS"
+            );
             let segments = imgt_segments(&sequence);
             assert_eq!(segments.fr2, "VHWVRQPPGKGLEWLVV", "{residue}");
             assert_eq!(segments.cdr2, format!("{residue}WAGGST"), "{residue}");
@@ -1486,7 +1558,9 @@ mod tests {
     // Human IGKV1-39*01 and IGKJ1 with an extra S in FR1
     #[test]
     fn an_extra_fr1_residue_keeps_residue_1() {
-        let segments = imgt_segments("DIQMTQSPSSSLSASVGDRVTITCRASQSISSYLNWYQQKPGKAPKLLIYAASSLQSGVPSRFSGSGSGTDFTLTISSLQPEDFATYYCQQSYSTPWTFGQGTKVEIK");
+        let segments = imgt_segments(
+            "DIQMTQSPSSSLSASVGDRVTITCRASQSISSYLNWYQQKPGKAPKLLIYAASSLQSGVPSRFSGSGSGTDFTLTISSLQPEDFATYYCQQSYSTPWTFGQGTKVEIK",
+        );
         assert_eq!(segments.prefix, "");
         assert_eq!(segments.fr1, "DIQMTQSPSSSLSASVGDRVTITCRAS");
     }
@@ -1512,5 +1586,87 @@ mod tests {
         ));
         assert_eq!(segments.cdr3, cdr3);
         assert!(segments.fr4.starts_with("WGQG"), "{}", segments.fr4);
+    }
+}
+
+#[cfg(all(test, feature = "anarcii"))]
+mod nat_device_tests {
+    use super::*;
+
+    const HEAVY: &str = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGISWVRQAPGQGLEWMGWISAYNGNTNYAQKLQGRVTMTTDTSTSTAYMELRSLRSDDTAVYYCARDYYGSGSYYFDYWGQGTLVTVSS";
+
+    fn annotator(method: &str) -> Result<Annotator> {
+        Annotator::from_names_with_method(["ig"], "imgt", Some(0.0), method.parse()?)
+    }
+
+    #[test]
+    fn the_nat_methods_parse_in_any_case() {
+        assert_eq!("nat".parse::<Method>().unwrap(), Method::Nat);
+        assert_eq!("nat:cpu".parse::<Method>().unwrap(), Method::NatCpu);
+        assert_eq!("NAT:GPU".parse::<Method>().unwrap(), Method::NatGpu);
+        assert_eq!(Method::NatCpu.name(), "nat:cpu");
+        assert!(Method::NatGpu.is_nat() && !Method::Alignment.is_nat());
+    }
+
+    #[test]
+    fn nat_cpu_and_plain_nat_always_build_and_number() {
+        for method in ["nat", "nat:cpu"] {
+            let result = annotator(method).unwrap().number(HEAVY).unwrap();
+            assert_eq!(result.chain, Chain::IGH, "{method}");
+        }
+    }
+
+    #[test]
+    fn nat_gpu_is_an_error_up_front_exactly_when_there_is_no_gpu() {
+        match (crate::nat::gpu_status(), annotator("nat:gpu")) {
+            (Ok(()), Ok(annotator)) => {
+                assert_eq!(annotator.number(HEAVY).unwrap().chain, Chain::IGH);
+            }
+            (
+                Err(reason),
+                Err(Error::DeviceUnavailable {
+                    method,
+                    reason: got,
+                }),
+            ) => {
+                assert_eq!(method, Method::NatGpu);
+                assert_eq!(&got, reason);
+            }
+            (status, built) => panic!(
+                "GPU status {status:?} but building nat:gpu gave {:?}",
+                built.map(|_| ())
+            ),
+        }
+    }
+
+    #[test]
+    fn a_polars_expression_runs_plain_nat_on_the_cpu_and_leaves_the_rest_alone() {
+        let nat = annotator("nat").unwrap().for_polars().unwrap();
+        assert_eq!(nat.method, Method::NatCpu);
+        let cpu = annotator("nat:cpu").unwrap().for_polars().unwrap();
+        assert_eq!(cpu.method, Method::NatCpu);
+        let alignment = annotator("alignment").unwrap().for_polars().unwrap();
+        assert_eq!(alignment.method, Method::Alignment);
+        if crate::nat::gpu_status().is_ok() {
+            let gpu = annotator("nat:gpu").unwrap().for_polars().unwrap();
+            assert_eq!(gpu.method, Method::NatGpu);
+        }
+    }
+
+    #[test]
+    fn the_gpu_and_the_cpu_number_alike() {
+        if crate::nat::gpu_status().is_err() {
+            return;
+        }
+        let cpu = annotator("nat:cpu").unwrap();
+        let gpu = annotator("nat:gpu").unwrap();
+        let (a, b) = (cpu.number(HEAVY).unwrap(), gpu.number(HEAVY).unwrap());
+        assert_eq!(a.positions, b.positions);
+        assert!(
+            (a.confidence - b.confidence).abs() < 1e-3,
+            "{} vs {}",
+            a.confidence,
+            b.confidence
+        );
     }
 }

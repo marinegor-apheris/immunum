@@ -768,3 +768,63 @@ class TestOtherModelMethods:
             assert result.error is None, case["name"]
             assert result.chain == case["chain"], case["name"]
             assert _numbering_matches(result, case), case["name"]
+
+
+NAT_HEAVY = (
+    "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGISWVRQAPGQGLEWMGWISAYNGNTNYAQKLQGRVTMTTDTSTSTAY"
+    "MELRSLRSDDTAVYYCARDYYGSGSYYFDYWGQGTLVTVSS"
+)
+
+
+class TestNatDevice:
+    """`nat`, `nat:cpu` and `nat:gpu` pick where the single-pass model runs."""
+
+    @staticmethod
+    def _gpu_annotator():
+        try:
+            return immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="nat:gpu")
+        except immunum.Error as error:
+            if error.kind == "method_unavailable":
+                pytest.skip("this build has no model methods")
+            assert error.kind == "device_unavailable"
+            return None
+
+    def test_cpu_and_plain_nat_build_and_number(self):
+        for method in ("nat", "nat:cpu"):
+            try:
+                annotator = immunum.Annotator(
+                    ["ig"], "imgt", min_confidence=0.0, method=method
+                )
+            except immunum.Error as error:
+                assert error.kind == "method_unavailable"
+                pytest.skip("this build has no model methods")
+            assert annotator.number(NAT_HEAVY).chain == "H"
+
+    def test_an_explicit_gpu_is_an_error_up_front_or_numbers(self):
+        annotator = self._gpu_annotator()
+        if annotator is None:
+            return
+        assert annotator.number(NAT_HEAVY).chain == "H"
+
+    def test_the_gpu_and_the_cpu_agree(self):
+        gpu = self._gpu_annotator()
+        if gpu is None:
+            pytest.skip("no usable GPU here")
+        cpu = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="nat:cpu")
+        a, b = cpu.number(NAT_HEAVY), gpu.number(NAT_HEAVY)
+        assert a.numbering == b.numbering
+        assert abs(a.confidence - b.confidence) < 1e-3
+
+    def test_polars_runs_plain_nat_like_the_cpu(self):
+        pl = pytest.importorskip("polars")
+        from immunum import polars as ip
+
+        try:
+            plain = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="nat")
+        except immunum.Error:
+            pytest.skip("this build has no model methods")
+        cpu = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="nat:cpu")
+        frame = pl.DataFrame({"sequence": [NAT_HEAVY] * 3})
+        got = frame.select(ip.number(pl.col("sequence"), annotator=plain).alias("n"))
+        want = frame.select(ip.number(pl.col("sequence"), annotator=cpu).alias("n"))
+        assert got.to_dicts() == want.to_dicts()

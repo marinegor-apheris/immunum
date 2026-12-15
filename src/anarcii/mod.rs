@@ -61,7 +61,7 @@ impl crate::types::Method {
         use crate::types::Method;
         Some(match self {
             Method::Alignment => return None,
-            Method::Nat => return None,
+            Method::Nat | Method::NatCpu | Method::NatGpu => return None,
             Method::AnarciiAntibody | Method::BurnAntibody => ModelKind::AntibodyAccuracy,
             Method::AnarciiAntibodySpeed | Method::BurnAntibodySpeed => ModelKind::AntibodySpeed,
             Method::AnarciiTcr | Method::BurnTcr => ModelKind::TcrAccuracy,

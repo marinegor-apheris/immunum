@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The single-pass `nat` method picks its device: `method="nat"` runs on the GPU from plain Python when the build
+  has a GPU backend and one is present (CUDA, Metal, ROCm or Vulkan, whichever Burn finds first, enabled with the
+  `cuda`, `metal`, `rocm` and `vulkan` Cargo features; the Python package is built with `metal`) and on the CPU
+  otherwise and inside Polars expressions; `"nat:cpu"` and `"nat:gpu"` pin it, and `"nat:gpu"` is an error
+  (`device_unavailable`) before any sequence is numbered when there is no usable GPU. The CPU path uses Burn's SIMD
+  kernels.
 - More numbering methods: ports of ANARCII's models (Oxford Protein Informatics Group), which
   number chains with trained weights instead of alignment. They are off by default and need the
   `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and the `immunum` command it

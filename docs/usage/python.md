@@ -28,7 +28,10 @@ with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii_antibody")
 - `method`: `"alignment"`, the default; the `"anarcii_*"` methods, which number with an ANARCII model and ANARCII's
   own rules after it; or the `"burn_*"` methods, the same models as plain aligners. Each family has antibody, TCR and
   VNAR variants (`"anarcii_tcr"`, `"burn_vnar"`, …); `"anarcii"` and `"anarcii_legacy"` alias `"anarcii_antibody"` and
-  `"burn"` aliases `"burn_antibody"`. See [The ANARCII method](anarcii.md).
+  `"burn"` aliases `"burn_antibody"`. See [The ANARCII method](anarcii.md). `"nat"` is the single-pass model: it
+  runs on the GPU from plain Python when the build has a GPU backend (CUDA, Metal, ROCm or Vulkan) and one is present,
+  and on the CPU otherwise and inside Polars expressions; `"nat:cpu"` and `"nat:gpu"` pin the device, and `"nat:gpu"`
+  raises `immunum.Error` (kind `device_unavailable`) up front when there is no GPU.
 
 ## Numbering
 

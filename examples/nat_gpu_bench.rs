@@ -8,8 +8,12 @@
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("a file with one sequence per line");
-    let batch: usize = args.next().map_or(64, |value| value.parse().expect("batch size"));
-    let cpu_limit: usize = args.next().map_or(usize::MAX, |value| value.parse().expect("cpu limit"));
+    let batch: usize = args
+        .next()
+        .map_or(64, |value| value.parse().expect("batch size"));
+    let cpu_limit: usize = args
+        .next()
+        .map_or(usize::MAX, |value| value.parse().expect("cpu limit"));
     let sequences: Vec<String> = std::fs::read_to_string(path)
         .expect("readable file")
         .lines()
@@ -24,16 +28,43 @@ fn main() {
         );
     };
     let cpu_count = sequences.len().min(cpu_limit);
-    report("cpu (flex, one thread)", immunum::nat_forward_seconds(&sequences[..cpu_count], batch, 2, false), cpu_count);
-    let (seconds, numbered) = immunum::nat_end_to_end_seconds(&sequences[..cpu_count], batch, 2, false);
-    report("cpu end to end (forward + Viterbi + post-processing)", seconds, cpu_count);
+    report(
+        "cpu (flex, one thread)",
+        immunum::nat_forward_seconds(&sequences[..cpu_count], batch, 2, false),
+        cpu_count,
+    );
+    let (seconds, numbered) =
+        immunum::nat_end_to_end_seconds(&sequences[..cpu_count], batch, 2, false);
+    report(
+        "cpu end to end (forward + Viterbi + post-processing)",
+        seconds,
+        cpu_count,
+    );
     println!("  numbered {numbered} of {cpu_count}");
-    #[cfg(feature = "cuda")]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "rocm",
+        feature = "vulkan"
+    ))]
     {
         let (seconds, numbered) = immunum::nat_end_to_end_seconds(&sequences, batch, 3, true);
-        report("cuda end to end (forward + Viterbi + post-processing)", seconds, sequences.len());
+        report(
+            "cuda end to end (forward + Viterbi + post-processing)",
+            seconds,
+            sequences.len(),
+        );
         println!("  numbered {numbered} of {}", sequences.len());
     }
-    #[cfg(feature = "cuda")]
-    report("cuda", immunum::nat_forward_seconds(&sequences, batch, 3, true), sequences.len());
+    #[cfg(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "rocm",
+        feature = "vulkan"
+    ))]
+    report(
+        "cuda",
+        immunum::nat_forward_seconds(&sequences, batch, 3, true),
+        sequences.len(),
+    );
 }

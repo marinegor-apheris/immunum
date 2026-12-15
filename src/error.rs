@@ -38,8 +38,14 @@ pub enum Error {
     UnsupportedChain { scheme: Scheme, chain: Chain },
 
     /// A method asked for in a build that does not include it
-    #[error("{method} method is not available in this build: rebuild immunum with the `anarcii` feature")]
+    #[error(
+        "{method} method is not available in this build: rebuild immunum with the `anarcii` feature"
+    )]
     MethodUnavailable { method: Method },
+
+    /// A device asked for explicitly that this machine or build cannot provide
+    #[error("{method} method needs a GPU, but none can be used: {reason}")]
+    DeviceUnavailable { method: Method, reason: String },
 
     /// A method that cannot number one of the configured chains
     #[error("{method} method only supported for {chains} chains, not {chain:?}", chains = method.chain_description())]
@@ -72,6 +78,7 @@ impl Error {
             Error::UnsupportedChain { .. } => "unsupported_chain",
             Error::MethodUnavailable { .. } => "method_unavailable",
             Error::UnsupportedMethodChain { .. } => "unsupported_method_chain",
+            Error::DeviceUnavailable { .. } => "device_unavailable",
             Error::InvalidMinConfidence(_) => "invalid_min_confidence",
             Error::InvalidPosition(_) => "invalid_position",
             Error::WrongSequence { .. } => "wrong_sequence",

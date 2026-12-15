@@ -19,16 +19,14 @@
 //! small because the vocabularies agree everywhere but the chain letters, and the
 //! species call, which has no ANARCII counterpart, never enters the stream.
 
-
-
 use crate::alignment::AlignedPosition;
 use crate::anarcii::postprocess;
 use crate::anarcii::tokenizer::encode;
-use crate::anarcii::{Failure, ModelKind, ModelNumbering, MAX_SEQUENCE_LENGTH};
+use crate::anarcii::{Failure, MAX_SEQUENCE_LENGTH, ModelKind, ModelNumbering};
 use crate::nat::weights;
 use crate::nat::{
-    chain_id, chain_of_id, Chain, NatOptions, NatNumbering, Species, CHAIN_LETTERS, CHAIN_SLOT,
-    EOS, INSERTION, LAST_CHAIN_LETTER, OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT,
+    CHAIN_LETTERS, CHAIN_SLOT, Chain, EOS, INSERTION, LAST_CHAIN_LETTER, NatNumbering, NatOptions,
+    OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT, Species, chain_id, chain_of_id,
 };
 
 /// The cost, in log-probability units, of the DP's SKIP transition once a position has
@@ -76,7 +74,8 @@ fn load_transitions() -> std::collections::HashMap<String, Transitions> {
     let mut tables = std::collections::HashMap::new();
     let json: serde_json::Value = match std::env::var("IMMUNUM_NAT_TRANSITIONS") {
         Ok(path) => {
-            let text = std::fs::read_to_string(&path).expect("the transition table file is readable");
+            let text =
+                std::fs::read_to_string(&path).expect("the transition table file is readable");
             serde_json::from_str(&text).expect("the transition table is JSON")
         }
         // The one table: resources/nat/transitions.json, which the training reads too.
@@ -106,7 +105,15 @@ fn load_transitions() -> std::collections::HashMap<String, Transitions> {
                     weight * entry[1].as_f64().expect("score") as f32;
             }
         }
-        tables.insert(name.clone(), Transitions { into, insertion, floor: weight * floor, end });
+        tables.insert(
+            name.clone(),
+            Transitions {
+                into,
+                insertion,
+                floor: weight * floor,
+                end,
+            },
+        );
     }
     tables
 }
@@ -116,20 +123,23 @@ fn load_transitions() -> std::collections::HashMap<String, Transitions> {
 /// One untimed pass first, for the kernels' compilation and autotuning; then `repeats` timed
 /// passes whose logits are all copied to the host, as the Viterbi needs them there. Returns
 /// the best pass's seconds. `cuda` runs on GPU 0, else on Burn's CPU backend.
-pub(crate) fn time_forward(sequences: &[String], batch_size: usize, repeats: usize, cuda: bool) -> f64 {
+pub(crate) fn time_forward(
+    sequences: &[String],
+    batch_size: usize,
+    repeats: usize,
+    cuda: bool,
+) -> f64 {
     use burn::tensor::kind::Int;
     use burn::tensor::{Device, Tensor, TensorData};
     use std::collections::BTreeMap;
 
     let device = if cuda {
-        #[cfg(feature = "cuda")]
-        {
-            Device::cuda(0)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            panic!("built without the `cuda` feature")
-        }
+        assert!(
+            weights::gpu_status().is_ok(),
+            "no usable GPU: {:?}",
+            weights::gpu_status()
+        );
+        weights::gpu_device()
     } else {
         weights::device()
     };
@@ -149,8 +159,15 @@ pub(crate) fn time_forward(sequences: &[String], batch_size: usize, repeats: usi
         for (length, group) in &by_length {
             for chunk in group.chunks(batch_size) {
                 let ids: Vec<i64> = chunk.iter().flatten().copied().collect();
-                let src = Tensor::<2, Int>::from_ints(TensorData::new(ids, [chunk.len(), *length]), device);
-                let logits: Vec<f32> = model.forward(src).to_data().try_to_vec().expect("float32 logits");
+                let src = Tensor::<2, Int>::from_ints(
+                    TensorData::new(ids, [chunk.len(), *length]),
+                    device,
+                );
+                let logits: Vec<f32> = model
+                    .forward(src)
+                    .to_data()
+                    .try_to_vec()
+                    .expect("float32 logits");
                 checksum += logits[0];
             }
         }
@@ -181,14 +198,12 @@ pub(crate) fn time_end_to_end(
     use std::collections::BTreeMap;
 
     let device = if cuda {
-        #[cfg(feature = "cuda")]
-        {
-            Device::cuda(0)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            panic!("built without the `cuda` feature")
-        }
+        assert!(
+            weights::gpu_status().is_ok(),
+            "no usable GPU: {:?}",
+            weights::gpu_status()
+        );
+        weights::gpu_device()
     } else {
         weights::device()
     };
@@ -212,10 +227,16 @@ pub(crate) fn time_end_to_end(
                     .flat_map(|src| src.iter().copied().chain([CHAIN_SLOT, SPECIES_SLOT]))
                     .map(i64::from)
                     .collect();
-                let src = Tensor::<2, Int>::from_ints(TensorData::new(ids, [chunk.len(), width]), device);
-                let logits: Vec<f32> = model.forward(src).to_data().try_to_vec().expect("float32 logits");
+                let src =
+                    Tensor::<2, Int>::from_ints(TensorData::new(ids, [chunk.len(), width]), device);
+                let logits: Vec<f32> = model
+                    .forward(src)
+                    .to_data()
+                    .try_to_vec()
+                    .expect("float32 logits");
                 for (index, src) in chunk.iter().enumerate() {
-                    let rows = &logits[index * width * OUTPUT_VOCAB..(index + 1) * width * OUTPUT_VOCAB];
+                    let rows =
+                        &logits[index * width * OUTPUT_VOCAB..(index + 1) * width * OUTPUT_VOCAB];
                     numbered += usize::from(number_from_logits(src, rows, &options).is_ok());
                 }
             }
@@ -251,8 +272,8 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
         });
     }
 
-    let device = weights::device();
-    let model = weights::model(&device);
+    let device = weights::device_of(options.device);
+    let model = weights::model(options.device);
 
     // The input ids: `[<SOS>, residues, <EOS>]` with the two slots after them.
     let src = encode(sequence);
@@ -266,7 +287,11 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
 /// Everything after the forward pass: the chain and species calls, the Viterbi read-off and
 /// the post-processing. `src` is the encoded sequence (`<SOS>`, residues, `<EOS>`) and
 /// `logits` the model's rows for it with the two slots after, `[(src.len() + 2) * OUTPUT_VOCAB]`.
-fn number_from_logits(src: &[u16], logits: &[f32], options: &NatOptions) -> Result<NatNumbering, Failure> {
+fn number_from_logits(
+    src: &[u16],
+    logits: &[f32],
+    options: &NatOptions,
+) -> Result<NatNumbering, Failure> {
     let residues = src.len() - 2;
     let row = |position: usize| &logits[position * OUTPUT_VOCAB..(position + 1) * OUTPUT_VOCAB];
 
@@ -466,8 +491,11 @@ pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transiti
     let Some(last) = first.iter().rposition(|&label| is_position(label)) else {
         return first;
     };
-    let started = first.iter().position(|&label| is_position(label)).unwrap_or(last);
-    let internal_skip = first[started..=last].iter().any(|&label| label == SKIP);
+    let started = first
+        .iter()
+        .position(|&label| is_position(label))
+        .unwrap_or(last);
+    let internal_skip = first[started..=last].contains(&SKIP);
     if !internal_skip {
         return first;
     }
@@ -922,6 +950,7 @@ mod tests {
             let options = NatOptions {
                 allowed_chains: vec![chain],
                 allowed_species: None,
+                ..NatOptions::default()
             };
             if let Ok(numbering) = align(&sequence, &options) {
                 assert_eq!(numbering.inner.chain, chain);

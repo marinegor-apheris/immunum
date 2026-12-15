@@ -283,15 +283,28 @@ pub enum Method {
     /// forbids the IMGT numbers from decreasing, and the chains the annotator was
     /// built with infilled into the chain call. Numbers every chain the corpus
     /// covers, antibody and TCR alike.
-    #[strum(
-        to_string = "nat",
-        serialize = "nat",
-        ascii_case_insensitive
-    )]
+    ///
+    /// `nat` picks its device by where it runs: the GPU when this build has a GPU backend and
+    /// one is present, from plain Python, and the CPU from a Polars expression, where the
+    /// rows already run in parallel on the cores. `nat:cpu` and `nat:gpu` force a device;
+    /// `nat:gpu` is an error, before any sequence is numbered, when there is no GPU to use.
+    #[strum(to_string = "nat", serialize = "nat", ascii_case_insensitive)]
     Nat,
+    /// The single-pass model, forced onto the CPU (Burn's `flex` backend with its SIMD kernels).
+    #[strum(to_string = "nat:cpu", serialize = "nat:cpu", ascii_case_insensitive)]
+    NatCpu,
+    /// The single-pass model, forced onto the GPU: CUDA, Metal, ROCm or Vulkan, whichever this
+    /// build has and Burn finds first. An error when there is none.
+    #[strum(to_string = "nat:gpu", serialize = "nat:gpu", ascii_case_insensitive)]
+    NatGpu,
 }
 
 impl Method {
+    /// Whether this is one of the single-pass `nat` methods.
+    pub fn is_nat(self) -> bool {
+        matches!(self, Method::Nat | Method::NatCpu | Method::NatGpu)
+    }
+
     /// Whether this method numbers with an ANARCII model, which needs the `anarcii` feature.
     pub fn uses_model(self) -> bool {
         !matches!(self, Method::Alignment)
@@ -326,7 +339,7 @@ impl Method {
             | Method::BurnTcrSpeed => TCR_CHAINS.contains(&chain),
             Method::AnarciiVnar | Method::BurnVnar => chain == Chain::IGH,
             // The single-pass model carries every chain in its one vocabulary.
-            Method::Nat => ALL_CHAINS.contains(&chain),
+            Method::Nat | Method::NatCpu | Method::NatGpu => ALL_CHAINS.contains(&chain),
         }
     }
 
@@ -343,7 +356,9 @@ impl Method {
             | Method::BurnTcr
             | Method::BurnTcrSpeed => "TCR (TRA, TRB, TRG, TRD)",
             Method::AnarciiVnar | Method::BurnVnar => "heavy (IGH)",
-            Method::Nat => "antigen receptors (IGH, IGK, IGL, TRA, TRB, TRG, TRD)",
+            Method::Nat | Method::NatCpu | Method::NatGpu => {
+                "antigen receptors (IGH, IGK, IGL, TRA, TRB, TRG, TRD)"
+            }
         }
     }
 
@@ -362,6 +377,8 @@ impl Method {
             Method::BurnTcrSpeed => "burn_tcr_speed",
             Method::BurnVnar => "burn_vnar",
             Method::Nat => "nat",
+            Method::NatCpu => "nat:cpu",
+            Method::NatGpu => "nat:gpu",
         }
     }
 }
@@ -488,7 +505,7 @@ impl FromStr for Position {
                 return Err(Error::InvalidPosition(format!(
                     "invalid insertion part: {}",
                     s
-                )))
+                )));
             }
         };
 

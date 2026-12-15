@@ -1,14 +1,14 @@
-use crate::annotator::{per_domain, Annotator, NumberingResult, SegmentResult};
+use crate::annotator::{Annotator, NumberingResult, SegmentResult, per_domain};
 use crate::error::SequenceError;
 use crate::numbering::SEGMENT_NAMES;
 use crate::types::Position;
 use polars::prelude::*;
 use polars_arrow::bitmap::MutableBitmap;
 use polars_arrow::offset::Offsets;
-use polars_core::utils::rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use polars_core::POOL;
-use pyo3_polars::derive::polars_expr;
+use polars_core::utils::rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use pyo3_polars::PolarsAllocator;
+use pyo3_polars::derive::polars_expr;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::io::Write;
 
@@ -39,7 +39,8 @@ fn deserialize_annotator_from_bytes<'de, D: Deserializer<'de>>(
         }
     }
     let bytes = d.deserialize_bytes(BytesVisitor)?;
-    postcard::from_bytes(&bytes).map_err(serde::de::Error::custom)
+    let annotator: Annotator = postcard::from_bytes(&bytes).map_err(serde::de::Error::custom)?;
+    annotator.for_polars().map_err(serde::de::Error::custom)
 }
 
 #[derive(Serialize, Deserialize)]

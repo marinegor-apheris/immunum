@@ -23,6 +23,7 @@ mod decode;
 pub(crate) use decode::{time_end_to_end, time_forward};
 mod model;
 mod weights;
+pub(crate) use weights::{gpu_status, NatDevice};
 
 use crate::types::Chain;
 
@@ -191,6 +192,8 @@ pub(crate) struct NatOptions {
     pub allowed_chains: Vec<Chain>,
     /// The species the model may call; `None` for every species it knows.
     pub allowed_species: Option<Vec<Species>>,
+    /// The device the model runs on.
+    pub device: NatDevice,
 }
 
 /// A sequence the single-pass model numbered, with the species it called.
