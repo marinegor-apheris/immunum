@@ -43,6 +43,9 @@ wasm = ["dep:wasm-bindgen", "dep:js-sys"]
 # Numbering with the ANARCII language model (a port on Burn) as an alternative to alignment.
 # Needs Rust 1.95 or newer, unlike the rest of immunum.
 anarcii = ["dep:burn"]
+# The same models on an NVIDIA GPU (Burn's CUDA backend), for the batched forward pass benchmark
+# `examples/nat_gpu_bench.rs`; needs the CUDA toolkit libraries at run time.
+cuda = ["anarcii", "burn/cuda"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

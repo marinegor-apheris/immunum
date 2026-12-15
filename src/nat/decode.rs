@@ -111,6 +111,128 @@ fn load_transitions() -> std::collections::HashMap<String, Transitions> {
     tables
 }
 
+/// Time the forward pass of the single-pass model over `sequences`, batched: the sequences
+/// of one length share a batch (the encoder takes no padding), at most `batch_size` of them.
+/// One untimed pass first, for the kernels' compilation and autotuning; then `repeats` timed
+/// passes whose logits are all copied to the host, as the Viterbi needs them there. Returns
+/// the best pass's seconds. `cuda` runs on GPU 0, else on Burn's CPU backend.
+pub(crate) fn time_forward(sequences: &[String], batch_size: usize, repeats: usize, cuda: bool) -> f64 {
+    use burn::tensor::kind::Int;
+    use burn::tensor::{Device, Tensor, TensorData};
+    use std::collections::BTreeMap;
+
+    let device = if cuda {
+        #[cfg(feature = "cuda")]
+        {
+            Device::cuda(0)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            panic!("built without the `cuda` feature")
+        }
+    } else {
+        weights::device()
+    };
+    let model = weights::load(&device);
+    let mut by_length: BTreeMap<usize, Vec<Vec<i64>>> = BTreeMap::new();
+    for sequence in sequences {
+        let mut input = encode(sequence);
+        input.push(CHAIN_SLOT);
+        input.push(SPECIES_SLOT);
+        by_length
+            .entry(input.len())
+            .or_default()
+            .push(input.into_iter().map(i64::from).collect());
+    }
+    let pass = |device: &Device| {
+        let mut checksum = 0.0f32;
+        for (length, group) in &by_length {
+            for chunk in group.chunks(batch_size) {
+                let ids: Vec<i64> = chunk.iter().flatten().copied().collect();
+                let src = Tensor::<2, Int>::from_ints(TensorData::new(ids, [chunk.len(), *length]), device);
+                let logits: Vec<f32> = model.forward(src).to_data().try_to_vec().expect("float32 logits");
+                checksum += logits[0];
+            }
+        }
+        checksum
+    };
+    let _ = pass(&device);
+    (0..repeats)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            let checksum = pass(&device);
+            assert!(checksum.is_finite());
+            start.elapsed().as_secs_f64()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Like [`time_forward`] with everything after it included: each sequence's logits go through
+/// the chain and species calls, the Viterbi and the post-processing, as `align` does. Returns
+/// the best pass's seconds and how many sequences came out numbered.
+pub(crate) fn time_end_to_end(
+    sequences: &[String],
+    batch_size: usize,
+    repeats: usize,
+    cuda: bool,
+) -> (f64, usize) {
+    use burn::tensor::kind::Int;
+    use burn::tensor::{Device, Tensor, TensorData};
+    use std::collections::BTreeMap;
+
+    let device = if cuda {
+        #[cfg(feature = "cuda")]
+        {
+            Device::cuda(0)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            panic!("built without the `cuda` feature")
+        }
+    } else {
+        weights::device()
+    };
+    let model = weights::load(&device);
+    let options = NatOptions::default();
+    let mut by_length: BTreeMap<usize, Vec<Vec<u16>>> = BTreeMap::new();
+    for sequence in sequences {
+        if sequence.len() > MAX_SEQUENCE_LENGTH {
+            continue;
+        }
+        let src = encode(sequence);
+        by_length.entry(src.len()).or_default().push(src);
+    }
+    let pass = |device: &Device| {
+        let mut numbered = 0usize;
+        for (length, group) in &by_length {
+            let width = length + 2;
+            for chunk in group.chunks(batch_size) {
+                let ids: Vec<i64> = chunk
+                    .iter()
+                    .flat_map(|src| src.iter().copied().chain([CHAIN_SLOT, SPECIES_SLOT]))
+                    .map(i64::from)
+                    .collect();
+                let src = Tensor::<2, Int>::from_ints(TensorData::new(ids, [chunk.len(), width]), device);
+                let logits: Vec<f32> = model.forward(src).to_data().try_to_vec().expect("float32 logits");
+                for (index, src) in chunk.iter().enumerate() {
+                    let rows = &logits[index * width * OUTPUT_VOCAB..(index + 1) * width * OUTPUT_VOCAB];
+                    numbered += usize::from(number_from_logits(src, rows, &options).is_ok());
+                }
+            }
+        }
+        numbered
+    };
+    let _ = pass(&device);
+    let mut best = f64::INFINITY;
+    let mut numbered = 0;
+    for _ in 0..repeats {
+        let start = std::time::Instant::now();
+        numbered = pass(&device);
+        best = best.min(start.elapsed().as_secs_f64());
+    }
+    (best, numbered)
+}
+
 /// Numbers `sequence` with the single-pass model, or says why it couldn't.
 ///
 /// The chain call is restricted to `options.allowed_chains` when it is not empty, the
@@ -134,11 +256,18 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
 
     // The input ids: `[<SOS>, residues, <EOS>]` with the two slots after them.
     let src = encode(sequence);
-    let residues = src.len() - 2;
     let mut input = src.clone();
     input.push(CHAIN_SLOT);
     input.push(SPECIES_SLOT);
     let logits = model.logits(&input, &device);
+    number_from_logits(&src, &logits, options)
+}
+
+/// Everything after the forward pass: the chain and species calls, the Viterbi read-off and
+/// the post-processing. `src` is the encoded sequence (`<SOS>`, residues, `<EOS>`) and
+/// `logits` the model's rows for it with the two slots after, `[(src.len() + 2) * OUTPUT_VOCAB]`.
+fn number_from_logits(src: &[u16], logits: &[f32], options: &NatOptions) -> Result<NatNumbering, Failure> {
+    let residues = src.len() - 2;
     let row = |position: usize| &logits[position * OUTPUT_VOCAB..(position + 1) * OUTPUT_VOCAB];
 
     // The chain call from the chain slot's row, and the species call from its own.

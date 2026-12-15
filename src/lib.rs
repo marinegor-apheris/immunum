@@ -112,6 +112,21 @@ pub(crate) mod anarcii;
 #[cfg(feature = "anarcii")]
 pub(crate) mod nat;
 
+/// Times the single-pass model's batched forward pass; for `examples/nat_gpu_bench.rs`.
+#[cfg(feature = "anarcii")]
+#[doc(hidden)]
+pub fn nat_forward_seconds(sequences: &[String], batch_size: usize, repeats: usize, cuda: bool) -> f64 {
+    nat::time_forward(sequences, batch_size, repeats, cuda)
+}
+
+/// Times the single-pass model end to end, batched: the forward pass, then each sequence's
+/// Viterbi and post-processing. Returns the seconds and the number of numbered sequences.
+#[cfg(feature = "anarcii")]
+#[doc(hidden)]
+pub fn nat_end_to_end_seconds(sequences: &[String], batch_size: usize, repeats: usize, cuda: bool) -> (f64, usize) {
+    nat::time_end_to_end(sequences, batch_size, repeats, cuda)
+}
+
 #[cfg(any(feature = "python", feature = "polars"))]
 mod python;
 

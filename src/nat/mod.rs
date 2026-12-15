@@ -20,6 +20,7 @@
 //! plus raw float32 blob the ANARCII checkpoints use.
 
 mod decode;
+pub(crate) use decode::{time_end_to_end, time_forward};
 mod model;
 mod weights;
 
