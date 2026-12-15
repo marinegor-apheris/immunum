@@ -50,6 +50,9 @@ pub(crate) struct Transitions {
     insertion: [f32; 129],
     /// The score of any forward step the table does not list.
     floor: f32,
+    /// The score of the numbering ending at each position, so that stopping mid-domain is
+    /// expensive. A table without `end` rows scores every ending 0.
+    end: [f32; 129],
 }
 
 /// The table for `chain`: its own if the file has one, else the file's `shared` table.
@@ -94,7 +97,16 @@ fn load_transitions() -> std::collections::HashMap<String, Transitions> {
             insertion[entry[0].as_u64().expect("from") as usize] =
                 weight * entry[1].as_f64().expect("score") as f32;
         }
-        tables.insert(name.clone(), Transitions { into, insertion, floor: weight * floor });
+        // Endings: the listed scores, the floor for the rest; none at all when the table has no `end` rows.
+        let mut end = [0.0f32; 129];
+        if let Some(rows) = table.get("end").and_then(|rows| rows.as_array()) {
+            end = [weight * floor; 129];
+            for entry in rows {
+                end[entry[0].as_u64().expect("from") as usize] =
+                    weight * entry[1].as_f64().expect("score") as f32;
+            }
+        }
+        tables.insert(name.clone(), Transitions { into, insertion, floor: weight * floor, end });
     }
     tables
 }
@@ -402,9 +414,11 @@ pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transiti
         tables.push(next_choices);
     }
 
-    // The best final state, and the path back through every row's choices.
+    // The best final state, with the score of the numbering ending there, and the path
+    // back through every row's choices.
+    let ending = |state: usize| best[state] + transitions.map_or(0.0, |table| table.end[state]);
     let mut state = (0..STATES)
-        .max_by(|a, b| best[*a].total_cmp(&best[*b]))
+        .max_by(|a, b| ending(*a).total_cmp(&ending(*b)))
         .expect("the states are never empty");
     let mut labels = vec![EOS; emissions.len()];
     for (index, table) in tables.iter().enumerate().rev() {
@@ -447,6 +461,7 @@ mod tests {
             into,
             insertion: [-9.2; 129],
             floor: -9.2,
+            end: [0.0; 129],
         }
     }
 
@@ -476,6 +491,28 @@ mod tests {
         assert_eq!(
             viterbi_with(&emissions, Some(&table)),
             vec![position(9), position(10)]
+        );
+    }
+
+    #[test]
+    fn an_ending_score_can_keep_the_numbering_from_stopping_or_continuing_somewhere_unlikely() {
+        // After 9 the last row either continues to 11 (listed, but the row is unsure) or
+        // is skipped, which costs the break penalty. Alone, 11 wins; when the table says a
+        // numbering almost never ends at 11 and often at 9, the skip does.
+        let emissions = vec![
+            row(&[(position(9), -0.1)]),
+            row(&[(SKIP, -0.2), (position(11), -2.0)]),
+        ];
+        assert_eq!(
+            viterbi_with(&emissions, Some(&table_listing_nine_to_eleven())),
+            vec![position(9), position(11)]
+        );
+        let mut table = table_listing_nine_to_eleven();
+        table.end = [-9.2; 129];
+        table.end[9] = 0.0;
+        assert_eq!(
+            viterbi_with(&emissions, Some(&table)),
+            vec![position(9), SKIP]
         );
     }
 

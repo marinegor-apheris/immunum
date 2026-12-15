@@ -53,9 +53,9 @@ def main() -> None:
     print(f"counting {len(rows)} rows from {len(training_pools)} groups")
     augment = None if args.no_augment else (40, 0.15, 0.3)  # train_nat's --max-flank / --truncation-3p-rate / --extra-flank-rate
     table = nat.count_transitions(rows, args.mode, np.random.default_rng([args.seed, 1]), augment)
-    tables = {"shared": table_rows(table.shared_steps, table.shared_insertions)}
+    tables = {"shared": table_rows(table.shared_steps, table.shared_insertions, table.shared_ends)}
     for chain, name in enumerate(nat.NAT_CHAIN_NAMES):
-        tables[name] = table_rows(table.steps[chain], table.insertions[chain])
+        tables[name] = table_rows(table.steps[chain], table.insertions[chain], table.ends[chain])
     out = {"mode": table.mode, "learned": False, "floor": round(math.log(nat.TRANSITION_FLOOR), 4),
            "kappa": nat.TRANSITION_KAPPA, "skip_break_penalty": nat.SKIP_BREAK_PENALTY, "tables": tables}
     args.out.write_text(json.dumps(out, separators=(",", ":")))

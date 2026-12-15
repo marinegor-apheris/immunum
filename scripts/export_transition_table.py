@@ -26,11 +26,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 import train_nat as nat  # noqa: E402
 
 
-def rows(steps, insertions):
-    return {
+def rows(steps, insertions, ends=None):
+    table = {
         "step": [[s, p, round(v, 4)] for (s, p), v in sorted(steps.items())],
         "insertion": [[s, round(v, 4)] for s, v in sorted(insertions.items())],
     }
+    if ends:
+        table["end"] = [[s, round(v, 4)] for s, v in sorted(ends.items())]
+    return table
 
 
 def main() -> None:
