@@ -69,6 +69,11 @@ clap = { version = "4.5.60", features = ["derive"], optional = true }
 burn = { version = "=0.22.1", default-features = false, features = [
     "std",
     "flex",
+    # `simd`: Burn's SIMD kernels for the elementwise ops (the matmuls are SIMD through `gemm`
+    # either way); about 12-19% more sequences per second on one thread. `apple-amx` is the
+    # experimental Apple matrix path of `gemm`, which gave nothing on an M5.
+    "simd",
+    "apple-amx",
 ], optional = true }
 
 pyo3 = { version = "0.25.0", features = [
