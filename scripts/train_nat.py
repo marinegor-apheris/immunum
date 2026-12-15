@@ -1792,6 +1792,13 @@ class Lattice(nn.Module):
         final = position.cummax(dim=1).values[:, -1]  # the last position written: the state it ends in
         return body + self.end_score[chains, final]
 
+    def crf_terms(
+        self, emissions: torch.Tensor, labels: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(log_partition, gold_score)` per sequence: the two sums of the sequence-level loss,
+        in one function so that `torch.compile` can fuse the whole forward algorithm."""
+        return self.log_partition(emissions, lengths, chains), self.gold_score(emissions, labels, lengths, chains)
+
     @torch.no_grad()
     def viterbi(self, emissions: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor) -> torch.Tensor:
         """The best path's labels, [batch, residues]; PAD past each sequence's end."""
@@ -1938,6 +1945,9 @@ def self_check_lattice() -> None:
 
 
 # ### Training and evaluation
+
+
+CRF_BUCKETS = (136, 168, 200)  # the residue-row widths the compiled forward algorithm is built for
 
 
 def schedule_multiplier(step: int, total_steps: int, warmup: int = WARMUP_STEPS) -> float:
@@ -2140,6 +2150,15 @@ def train_model(
     print("epoch  position  chain  species  full    breaks  ins-recall  span-end" + ("  viterbi-position  viterbi-full" if lattice is not None else ""))
     final: dict[str, float] = {}
     allowed_labels = torch.from_numpy(SEGMENT_ALLOWED)
+    crf_terms = lattice.crf_terms if lattice is not None else None
+    crf_compiled = False
+    if lattice is not None and args.compile_crf and device.type == "cuda":
+        # The forward algorithm is a Python loop of ~200 rows of small operations: eagerly it is
+        # tens of thousands of kernel launches per step (the step is CPU-bound). Compiled, the
+        # row's operations fuse, and the launches are replayed as CUDA graphs.
+        crf_terms = torch.compile(lattice.crf_terms, mode=args.compile_mode, dynamic=False)
+        crf_compiled = True
+        print(f"crf: torch.compile(mode={args.compile_mode}), residue rows padded to {CRF_BUCKETS}")
     step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -2187,11 +2206,17 @@ def train_model(
                 lengths = residue_mask.sum(dim=1)
                 width = int(lengths.max())
                 emissions = F.log_softmax(logits[:, 1 : width + 1], dim=-1)
-                gold = lattice.gold_score(emissions, targets[:, 1 : width + 1], lengths, chain_index)
+                labels = targets[:, 1 : width + 1]
+                if crf_compiled:
+                    # The compiled forward algorithm wants a few fixed shapes: pad the residue rows
+                    # to the next bucket (the padding is masked by `lengths`).
+                    bucket = next(size for size in CRF_BUCKETS if size >= width)
+                    emissions = F.pad(emissions, (0, 0, 0, bucket - width))
+                    labels = F.pad(labels, (0, bucket - width), value=PAD)
+                partition, gold = crf_terms(emissions, labels, lengths, chain_index)
                 on_lattice = (gold > NEG / 2) & numbered
                 off_lattice += int((~on_lattice & numbered).sum())
                 if on_lattice.any() and args.crf_weight:
-                    partition = lattice.log_partition(emissions, lengths, chain_index)
                     row_weight = torch.from_numpy(data.weight[batch]).to(device)
                     sequence_loss = (row_weight * (partition - gold))[on_lattice].sum() / (
                         row_weight * lengths
@@ -2508,6 +2533,12 @@ def parse_args() -> argparse.Namespace:
                         "numbered, half segment-only)")
     parser.add_argument("--segment-weight", type=float, default=1.0,
                         help="weight of the set-valued segment loss, computed on every row (0 switches it off)")
+    parser.add_argument("--compile-crf", action=argparse.BooleanOptionalAction, default=True,
+                        help="torch.compile the CRF term on CUDA (default on): ~200-row Python loop otherwise "
+                        "leaves the GPU idle behind kernel launches")
+    parser.add_argument("--compile-mode", default="max-autotune-no-cudagraphs",
+                        help="torch.compile mode of the CRF term (default max-autotune-no-cudagraphs; "
+                        "reduce-overhead adds CUDA graphs)")
     parser.add_argument("--segment-validation", type=int, default=100,
                         help="held-out segment rows per species|chain group (default 100)")
     parser.add_argument("--min-per-group", type=int, default=1000,
