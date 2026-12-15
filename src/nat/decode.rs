@@ -453,7 +453,37 @@ pub(crate) fn viterbi(emissions: &[Vec<f32>]) -> Vec<u16> {
 }
 
 /// The Viterbi with optional transition scores added to the emissions.
+///
+/// The shipping walk ends the numbering at the first `SKIP` after it started, so a path
+/// that skips a residue in the middle of the domain throws the rest of the domain away.
+/// When the best path does that, the decode is run again with `SKIP` forbidden up to the
+/// last residue that path numbered: the skipped residue then has to be an insertion or a
+/// shifted position, and the numbering reaches the end of the domain. The first path stays
+/// when there is no such path.
 pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transitions>) -> Vec<u16> {
+    let first = viterbi_core(emissions, transitions, None).0;
+    let is_position = |label: u16| (POSITIONS..POSITIONS + 128).contains(&label);
+    let Some(last) = first.iter().rposition(|&label| is_position(label)) else {
+        return first;
+    };
+    let started = first.iter().position(|&label| is_position(label)).unwrap_or(last);
+    let internal_skip = first[started..=last].iter().any(|&label| label == SKIP);
+    if !internal_skip {
+        return first;
+    }
+    match viterbi_core(emissions, transitions, Some(last)) {
+        (labels, true) => labels,
+        (_, false) => first,
+    }
+}
+
+/// The Viterbi proper. With `no_skip_through`, a `SKIP` is forbidden once numbering has
+/// started, up to and including that row. The flag is whether a path exists.
+fn viterbi_core(
+    emissions: &[Vec<f32>],
+    transitions: Option<&Transitions>,
+    no_skip_through: Option<usize>,
+) -> (Vec<u16>, bool) {
     /// The states: no position yet, then 1 to 128.
     const STATES: usize = 129;
     /// The label id of IMGT position `position`.
@@ -467,8 +497,9 @@ pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transiti
     best[0] = 0.0;
     let mut tables: Vec<[Choice; STATES]> = Vec::with_capacity(emissions.len());
 
-    for row in emissions {
+    for (row_index, row) in emissions.iter().enumerate() {
         let emission = |id: u16| row[usize::from(id)];
+        let skips_forbidden = no_skip_through.is_some_and(|through| row_index <= through);
         let mut next = [f32::NEG_INFINITY; STATES];
         let mut next_choices = [Choice::default(); STATES];
 
@@ -518,7 +549,7 @@ pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transiti
             // applies to the *predicted* SKIP, not to a true-SKIP target row (which the
             // teacher almost never has inside a span).
             let skip = emission(SKIP) + score - if state > 0 { SKIP_BREAK_PENALTY } else { 0.0 };
-            if skip > next[state] {
+            if skip > next[state] && !(skips_forbidden && state > 0) {
                 next[state] = skip;
                 next_choices[state] = Choice {
                     label: SKIP,
@@ -549,13 +580,14 @@ pub(crate) fn viterbi_with(emissions: &[Vec<f32>], transitions: Option<&Transiti
     let mut state = (0..STATES)
         .max_by(|a, b| ending(*a).total_cmp(&ending(*b)))
         .expect("the states are never empty");
+    let reachable = ending(state).is_finite();
     let mut labels = vec![EOS; emissions.len()];
     for (index, table) in tables.iter().enumerate().rev() {
         let choice = table[state];
         labels[index] = choice.label;
         state = usize::from(choice.previous);
     }
-    labels
+    (labels, reachable)
 }
 
 #[cfg(test)]
@@ -705,6 +737,23 @@ mod tests {
         ];
         let labels = viterbi(&emissions);
         assert_eq!(labels, vec![SKIP, position(9), position(10)]);
+    }
+
+    #[test]
+    fn a_skip_inside_the_domain_is_decoded_again_without_it() {
+        // 9, SKIP, 10, 11 beats every skip-free path when the middle residue's best other
+        // label is bad, so the first decode breaks the numbering at residue 2. The second
+        // decode forbids that skip: the residue becomes an insertion and the numbering
+        // reaches the last residue.
+        let emissions = vec![
+            row(&[(position(9), -0.1)]),
+            row(&[(SKIP, -0.1), (INSERTION, -4.0), (position(10), -6.0)]),
+            row(&[(position(10), -0.1)]),
+            row(&[(position(11), -0.1)]),
+        ];
+        let labels = viterbi(&emissions);
+        assert!(!labels.contains(&SKIP), "{labels:?}");
+        assert_eq!(labels[3], position(11));
     }
 
     #[test]
