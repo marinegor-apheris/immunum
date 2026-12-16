@@ -188,6 +188,24 @@ AUGMENT_TRUNCATION = 10
 AUGMENT_EXTRA_FLANK_RATE = 0.3  # chance of extra random residues at each end, on top of the flanks
 AUGMENT_EXTRA_FLANK_MIN = 5
 AUGMENT_EXTRA_FLANK_MAX = 20
+POSITION_128_LABEL = 131  # IMGT 128 (label = position + 3): the first constant-region residue
+MASK_ROW_RATE = 0.1  # of the rows: residues anywhere in the row (flanks included) are replaced by X
+MASK_FRACTION = (0.02, 0.15)  # a masked row's own per-residue chance is drawn from this range
+TAIL_STUB_RATE = 0.6  # of the rows that end at IMGT 127 on a chain that has a 128: chance the real constant region follows
+TAIL_STUB_MAX = 30
+# The constant-region starts a numbering continues into: the first residue is IMGT 128 for
+# heavy, TRA and TRG (ANARCII labels it so; light chains and TRB end at 127).
+TAIL_STUBS: dict[str, list[str]] = {
+    "igh": [
+        "ASTKGPSVFPLAPSSKSTSGGTAALGCLVK",  # human IgG1
+        "ASTKGPSVFPLAPCSRSTSESTAALGCLVK",  # human IgG2/4
+        "GSASAPTLFPLVSCENSPSDTSSVAVGCLA",  # human IgM
+        "ASPTSPKVFPLSLCSTQPDGNVVIACLVQG",  # human IgA
+        "AKTTPPSVYPLAPGSAAQTNSMVTLGCLVK",  # mouse IgG1
+    ],
+    "tca": ["NIQNPDPAVYQLRDSKSSDKSVCLFTDFDS", "IQNPEPAVYQLKDPRSQDSTLCLFTDFDSQ"],
+    "tcg": ["DKQLDADVSPKPTIFLPSIAETKLQKAGTY"],
+}
 STANDARD_RESIDUES = "ACDEFGHIKLMNPQRSTVWY"  # what the flanks draw from: no X
 
 CACHE_SENTINEL = "__nat_label_cache_header__"
@@ -1204,6 +1222,8 @@ RESIDUE_IDS = np.full(256, INPUT_X, dtype=np.uint8)
 for _letter in INPUT_RESIDUES:
     RESIDUE_IDS[ord(_letter)] = INPUT_RESIDUES.index(_letter) + 4
 FLANK_IDS = np.array([residue_id(letter) for letter in STANDARD_RESIDUES], dtype=np.uint8)
+CONSERVED_POSITIONS = (23, 41, 89, 104, 118, 119, 121, 128)
+CONSERVED_LABELS = torch.tensor([position + 3 for position in CONSERVED_POSITIONS])
 FLANK_WIDTH = AUGMENT_FLANK + AUGMENT_EXTRA_FLANK_MAX  # the most one end can gain
 AUGMENT_CHUNK = 100_000  # rows augmented per polars pass
 
@@ -1222,6 +1242,8 @@ def prepare_epoch(
     max_flank: int = AUGMENT_FLANK,
     truncation_3p_rate: float = AUGMENT_TRUNCATION_RATE,
     extra_flank_rate: float = AUGMENT_EXTRA_FLANK_RATE,
+    tail_stub_rate: float = TAIL_STUB_RATE,
+    mask_row_rate: float = MASK_ROW_RATE,
 ) -> EpochData:
     """Pad (and, with `rng`, augment) a whole epoch at once.
 
@@ -1264,6 +1286,25 @@ def prepare_epoch(
         before = before + np.where(extra, np.minimum(extra_before, budget - before), 0)
         extra_after = rng.integers(AUGMENT_EXTRA_FLANK_MIN, AUGMENT_EXTRA_FLANK_MAX + 1, count)
         after = after + np.where(extra, np.minimum(extra_after, budget - before - after), 0)
+        # A core that ends at IMGT 127 on a chain with a 128 may be followed by the real
+        # constant region, whose first residue is 128: the corpus rows stop at the J segment,
+        # and a flank labelled SKIP after 127 would teach the model to drop the 128.
+        last_label = labels[np.arange(count), np.maximum(lengths - 1, 0)]
+        stub_rows = np.zeros(count, dtype=bool)
+        stub_chosen = np.zeros(count, dtype=np.int64)
+        stub_length = np.zeros(count, dtype=np.int64)
+        if tail_stub_rate > 0:
+            chains = np.array([row.chain for row in rows])
+            stub_rows = (
+                numbered & (cut3 == 0) & (last_label == POSITION_128_LABEL - 1)
+                & np.isin(chains, list(TAIL_STUBS)) & (rng.random(count) < tail_stub_rate)
+            )
+            stub_length = np.where(stub_rows, rng.integers(1, TAIL_STUB_MAX + 1, count), 0)
+            room = budget - before
+            stub_length = np.minimum(stub_length, room)
+            stub_rows &= stub_length > 0
+            stub_length = np.where(stub_rows, stub_length, 0)
+            after = np.where(stub_rows, np.maximum(after, stub_length), after)
         def assemble(column: str, flank: str, end_flank: str) -> pl.Expr:
             return (
                 pl.concat_list(
@@ -1308,6 +1349,35 @@ def prepare_epoch(
             out_segments[low:high] = out["segments"].to_numpy()
         residues, labels, segments = out_residues, out_labels, out_segments
         lengths = before + core + after
+        if stub_rows.any():
+            chains = np.array([row.chain for row in rows])
+            for chain, stubs in TAIL_STUBS.items():
+                chosen = np.flatnonzero(stub_rows & (chains == chain))
+                if not len(chosen):
+                    continue
+                table = np.full((len(stubs), TAIL_STUB_MAX), PAD, dtype=np.uint8)
+                for index, stub in enumerate(stubs):
+                    table[index, : len(stub[:TAIL_STUB_MAX])] = RESIDUE_IDS[np.frombuffer(stub[:TAIL_STUB_MAX].encode("ascii"), dtype=np.uint8)]
+                variant = rng.integers(0, len(stubs), len(chosen))
+                offsets = np.arange(TAIL_STUB_MAX)[None, :]
+                live = offsets < stub_length[chosen][:, None]
+                columns = np.minimum((before + core)[chosen][:, None] + offsets, residues.shape[1] - 1)
+                target_rows = np.broadcast_to(chosen[:, None], columns.shape)
+                residues[target_rows[live], columns[live]] = table[variant][live]
+                labels[target_rows[live], columns[live]] = SKIP
+                segments[target_rows[live], columns[live]] = SEGMENT_POSTFIX
+                first = (before + core)[chosen]
+                labels[chosen, first] = POSITION_128_LABEL
+                segments[chosen, first] = 8
+        if mask_row_rate > 0:
+            # As in masked-language-model training: a tenth of the rows have residues replaced
+            # by X, uniformly over the whole row, flanks included. The labels stay the teacher's,
+            # so the model learns to number through unknown residues (ANARCII does the same).
+            masked_rows = rng.random(count) < mask_row_rate
+            chance = rng.uniform(*MASK_FRACTION, count)
+            draw = rng.random(residues.shape) < chance[:, None]
+            inside = np.arange(residues.shape[1])[None, :] < lengths[:, None]
+            residues[draw & inside & masked_rows[:, None]] = INPUT_X
     return EpochData(
         residues,
         labels,
@@ -1326,9 +1396,10 @@ def make_batch(
     data: EpochData,
     indices: np.ndarray,
     device: torch.device,
-    insertion_weight: float = 1.0,
+    insertion_weight: float = 0.5,
     flank_skip_weight: float = 1.0,
     internal_skip_weight: float = 1.0,
+    conserved_weight: float = 3.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """One padded batch, built on `device` from slices of the epoch's arrays: input ids,
     targets, per-row loss weights, residue mask, and each sequence's chain as an index
@@ -1347,7 +1418,10 @@ def make_batch(
     row is fatal only when a position row follows it in the same sequence. Such
     internal SKIPs get `internal_skip_weight`; SKIP rows with no position after them
     (prefix and postfix flanks, where SKIP is the correct label) get `flank_skip_weight`;
-    insertion rows get `insertion_weight`; everything else 1. Every weight is scaled by
+    insertion rows get `insertion_weight`; the framework anchors (IMGT 23, 41, 89, 104, 118,
+    119, 121 and 128, the first constant-region residue) get `conserved_weight`, so the
+    cysteines and the tryptophan count for more than an insertion like 111A; everything
+    else 1. Every weight is scaled by
     the sequence's own weight.
     """
     lengths = torch.from_numpy(data.lengths[indices]).to(device)
@@ -1377,6 +1451,9 @@ def make_batch(
     positions_from_here = is_position.flip(1).cumsum(1).flip(1)
     position_after = (positions_from_here - is_position.long()) > 0
     residue_weight = torch.ones(batch, longest, device=device)
+    if conserved_weight != 1.0:
+        anchors = torch.isin(labels, CONSERVED_LABELS.to(device))
+        residue_weight = torch.where(anchors, torch.full_like(residue_weight, conserved_weight), residue_weight)
     residue_weight = torch.where(labels == INSERTION, torch.full_like(residue_weight, insertion_weight), residue_weight)
     skip_weight = torch.where(
         position_after,
@@ -1948,6 +2025,34 @@ def self_check_lattice() -> None:
 
 
 CRF_BUCKETS = (136, 168, 200)  # the residue-row widths the compiled forward algorithm is built for
+CRF_STRIDE = 64  # past the last bucket (long contexts), one bucket per this many residues
+
+
+def crf_buckets() -> tuple[int, ...]:
+    """The compiled widths: the fixed short ones under MAX_RESIDUES, then one every CRF_STRIDE, then MAX_RESIDUES."""
+    sizes = {size for size in CRF_BUCKETS if size < MAX_RESIDUES}
+    sizes.update(range(max(CRF_BUCKETS) + CRF_STRIDE, MAX_RESIDUES, CRF_STRIDE))
+    sizes.add(MAX_RESIDUES)
+    return tuple(sorted(sizes))
+
+
+def batch_order(lengths: np.ndarray, batch_size: int, rng: np.random.Generator, bucketed: bool) -> np.ndarray:
+    """The epoch's row order. Batches are padded to their longest row and attention is
+    quadratic, so with long contexts a random batch costs the longest row's price: sort
+    in chunks of 50 batches by length (noisy keys), cut into batches, and shuffle the
+    batches, so each batch is near-uniform in length yet every epoch sees a new mix."""
+    order = rng.permutation(len(lengths))
+    if not bucketed:
+        return order
+    chunk = batch_size * 50
+    pieces = []
+    for low in range(0, len(order), chunk):
+        part = order[low : low + chunk]
+        pieces.append(part[np.argsort(lengths[part] + rng.random(len(part)), kind="stable")])
+    ordered = np.concatenate(pieces)
+    starts = np.arange(0, len(ordered), batch_size)
+    shuffled = rng.permutation(len(starts))
+    return np.concatenate([ordered[starts[i] : starts[i] + batch_size] for i in shuffled])
 
 
 def schedule_multiplier(step: int, total_steps: int, warmup: int = WARMUP_STEPS) -> float:
@@ -2158,7 +2263,7 @@ def train_model(
         # row's operations fuse, and the launches are replayed as CUDA graphs.
         crf_terms = torch.compile(lattice.crf_terms, mode=args.compile_mode, dynamic=False)
         crf_compiled = True
-        print(f"crf: torch.compile(mode={args.compile_mode}), residue rows padded to {CRF_BUCKETS}")
+        print(f"crf: torch.compile(mode={args.compile_mode}), residue rows padded to {crf_buckets()}")
     step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -2170,15 +2275,17 @@ def train_model(
         # The whole epoch is padded and augmented at once (polars, on every core); the
         # batches are slices of it, assembled on the device.
         data = prepare_epoch(
-            training, rng, not args.no_augment, args.max_flank, args.truncation_3p_rate, args.extra_flank_rate
+            training, rng, not args.no_augment, args.max_flank, args.truncation_3p_rate, args.extra_flank_rate,
+            args.tail_stub_rate, args.mask_row_rate,
         )
-        order = rng.permutation(len(training))
+        order = batch_order(data.lengths, args.batch_size, rng, args.length_buckets)
         losses: list[float] = []
         off_lattice = 0
         for start in range(0, len(order), args.batch_size):
             batch = order[start : start + args.batch_size]
             ids, targets, weights, residue_mask, chain_index, segments, numbered = make_batch(
-                data, batch, device, args.insertion_weight, args.flank_skip_weight, args.internal_skip_weight
+                data, batch, device, args.insertion_weight, args.flank_skip_weight, args.internal_skip_weight,
+                args.conserved_weight,
             )
             logits = model(ids, pad_mask=ids == PAD)
             per_position = F.cross_entropy(
@@ -2210,7 +2317,7 @@ def train_model(
                 if crf_compiled:
                     # The compiled forward algorithm wants a few fixed shapes: pad the residue rows
                     # to the next bucket (the padding is masked by `lengths`).
-                    bucket = next(size for size in CRF_BUCKETS if size >= width)
+                    bucket = next(size for size in crf_buckets() if size >= width)
                     emissions = F.pad(emissions, (0, 0, 0, bucket - width))
                     labels = F.pad(labels, (0, bucket - width), value=PAD)
                 partition, gold = crf_terms(emissions, labels, lengths, chain_index)
@@ -2295,9 +2402,14 @@ def export(
     if stub.is_file() and stub.resolve() != (out_dir / f"{stem}.json").resolve():
         expected = json.loads(stub.read_text())
         expected_tensors = [(entry["name"], tuple(entry["shape"])) for entry in expected["tensors"]]
-        if expected_tensors != tensors:
+        # The position table's row count is the context length (--max-residues), so only it may differ.
+        def layout(entries):
+            return [(name, shape if name != "encoder.pos_embedding.weight" else shape[1:]) for name, shape in entries]
+
+        if layout(expected_tensors) != layout(tensors):
             fail("the export layout does not match the checkpoint stub's manifest")
-        if expected["parameter_count"] != parameter_count:
+        table_rows = dict(tensors)["encoder.pos_embedding.weight"][0] - dict(expected_tensors)["encoder.pos_embedding.weight"][0]
+        if expected["parameter_count"] + table_rows * HIDDEN != parameter_count:
             fail(f"the export holds {parameter_count} parameters, the stub says {expected['parameter_count']}")
 
     f32_path = out_dir / f"{stem}.f32"
@@ -2380,14 +2492,51 @@ def parse_args() -> argparse.Namespace:
         "The flags must match the training run whose validation set is wanted.",
     )
     parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument(
+        "--max-residues",
+        type=int,
+        default=MAX_RESIDUES,
+        help=f"the context cap: longest sequence trained on and the learned position table "
+        f"(max + 10 rows; default {MAX_RESIDUES}). A larger value than the --init checkpoint's "
+        "grows the table: the new rows start from the mean of the trained rows plus noise",
+    )
+    parser.add_argument(
+        "--length-buckets",
+        action="store_true",
+        help="group batches by length (shuffled), so long contexts do not make every batch "
+        "pay the longest row's quadratic attention",
+    )
+    parser.add_argument(
+        "--conserved-weight",
+        type=float,
+        default=3.0,
+        help="loss weight of the framework anchors (IMGT 23, 41, 89, 104, 118, 119, 121, 128); "
+        "with --insertion-weight below 1, an insertion like 111A counts for less than a cysteine",
+    )
+    parser.add_argument(
+        "--mask-row-rate",
+        type=float,
+        default=MASK_ROW_RATE,
+        help=f"share of the training rows that get residues replaced by X, anywhere in the row "
+        f"(flanks included), each with a per-row chance drawn from {MASK_FRACTION} "
+        f"(default {MASK_ROW_RATE}; 0 disables)",
+    )
+    parser.add_argument(
+        "--tail-stub-rate",
+        type=float,
+        default=TAIL_STUB_RATE,
+        help=f"chance that a heavy/TRA/TRG row ending at IMGT 127 is followed by the real "
+        f"constant-region start, whose first residue is 128 (default {TAIL_STUB_RATE}; 0 restores "
+        "the old 'everything after 127 is SKIP' labelling that makes the model drop the 128)",
+    )
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr-encoder", type=float, default=3e-4)
     parser.add_argument("--lr-head", type=float, default=1e-3)
     parser.add_argument(
         "--insertion-weight",
         type=float,
-        default=1.0,
-        help="loss weight of the rows whose true class is the insertion token (1.0 = unweighted; "
+        default=0.5,
+        help="loss weight of the rows whose true class is the insertion token (default 0.5, below 1 so a 111A counts for less than a conserved cysteine; 1.0 = unweighted; "
         "insertions are 1%% of rows while the shipping path under-predicts them badly)",
     )
     parser.add_argument(
@@ -2586,8 +2735,10 @@ def dump_val(validation: list[Row], path: Path) -> None:
 
 
 def main() -> None:
-    global DEVICE
+    global DEVICE, MAX_RESIDUES, MAX_LENGTH
     args = parse_args()
+    MAX_RESIDUES = args.max_residues
+    MAX_LENGTH = MAX_RESIDUES + 10
     torch.set_num_threads(min(8, os.cpu_count() or 1))
     rng = np.random.default_rng(args.seed)
     torch.manual_seed(args.seed)
@@ -2610,6 +2761,17 @@ def main() -> None:
             for name, tensor in checkpoint["state_dict"].items()
             if name in own and tensor.shape == own[name].shape
         }
+        old_table = checkpoint["state_dict"].get("encoder.pos_embedding.weight")
+        new_table = own.get("encoder.pos_embedding.weight")
+        if old_table is not None and new_table is not None and old_table.shape != new_table.shape:
+            # Grow (or shrink) the learned position table. Rows past the trained ones start
+            # from the trained rows' mean (the rows past ~150 are barely trained) plus noise.
+            rows = min(old_table.shape[0], new_table.shape[0])
+            grown = old_table[old_table.shape[0] - 60 : old_table.shape[0] - 10].mean(0, keepdim=True).repeat(new_table.shape[0], 1)
+            grown = grown + 0.02 * torch.randn_like(grown)
+            grown[:rows] = old_table[:rows].to(grown.device)
+            usable["encoder.pos_embedding.weight"] = grown
+            print(f"position table resized {tuple(old_table.shape)} -> {tuple(new_table.shape)}")
         if not usable:
             fail(f"{args.init} shares no tensor with a {args.layers}-layer model")
         model.load_state_dict(usable, strict=False)

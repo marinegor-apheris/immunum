@@ -23,7 +23,6 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::anarcii::model::Encoder;
 
-
 /// The encoder and the head. There is no decoder.
 #[derive(Module, Debug)]
 pub struct NatModel {
@@ -63,7 +62,7 @@ impl NatModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anarcii::model::MAX_LENGTH;
+    use crate::nat::weights::position_rows;
     use crate::nat::weights::{self, device};
     use crate::nat::{CHAIN_SLOT, EOS, INPUT_VOCAB, OUTPUT_VOCAB, SOS, SPECIES_SLOT};
 
@@ -82,15 +81,16 @@ mod tests {
 
     #[test]
     fn a_sequence_fills_the_positional_table_but_never_passes_it() {
-        // 200 residues, the most the backend accepts, plus the bookends and slots: 204
-        // rows, inside the 210 the positional embedding holds.
+        // The most residues the checkpoint accepts, plus the bookends and slots, inside the
+        // rows the positional embedding holds.
+        let most = crate::nat::weights::max_residues();
         let input: Vec<u16> = [SOS]
             .into_iter()
-            .chain(std::iter::repeat_n(4, 200))
+            .chain(std::iter::repeat_n(4, most))
             .chain([EOS, CHAIN_SLOT, SPECIES_SLOT])
             .collect();
-        assert_eq!(input.len(), 204);
-        assert!(input.len() <= MAX_LENGTH);
+        assert_eq!(input.len(), most + 4);
+        assert!(input.len() <= position_rows());
 
         let device = device();
         let model = weights::load(&device);

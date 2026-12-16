@@ -23,7 +23,7 @@ mod decode;
 pub(crate) use decode::{time_end_to_end, time_forward};
 mod model;
 mod weights;
-pub(crate) use weights::{gpu_status, NatDevice};
+pub(crate) use weights::{gpu_status, max_residues, NatDevice};
 
 use crate::types::Chain;
 
@@ -235,7 +235,9 @@ mod tests {
 
     #[test]
     fn the_species_names_match_the_corpus_metadata() {
-        for name in ["human", "mouse", "rabbit", "rat", "rhesus", "camel", "shark"] {
+        for name in [
+            "human", "mouse", "rabbit", "rat", "rhesus", "camel", "shark",
+        ] {
             let species = Species::from_name(name);
             assert_eq!(species.name(), name);
             assert_ne!(species, Species::Unknown);
@@ -268,10 +270,22 @@ mod tests {
     fn the_chain_ids_keep_the_antibody_vocabulary() {
         // The antibody letters sit where the ANARCII antibody vocabulary has them, so its
         // post-processing reads a NAT chain call unchanged.
-        assert_eq!((chain_id(Chain::IGH), chain_id(Chain::IGL), chain_id(Chain::IGK)), (133, 134, 135));
+        assert_eq!(
+            (
+                chain_id(Chain::IGH),
+                chain_id(Chain::IGL),
+                chain_id(Chain::IGK)
+            ),
+            (133, 134, 135)
+        );
         // The TCR letters continue after them.
         assert_eq!(
-            (chain_id(Chain::TRA), chain_id(Chain::TRB), chain_id(Chain::TRG), chain_id(Chain::TRD)),
+            (
+                chain_id(Chain::TRA),
+                chain_id(Chain::TRB),
+                chain_id(Chain::TRG),
+                chain_id(Chain::TRD)
+            ),
             (136, 137, 138, 139)
         );
     }

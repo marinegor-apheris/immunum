@@ -153,7 +153,12 @@ impl Tensors {
 
     /// A 2-D weight in Burn's `[in, out]` layout, transposed from the checkpoint's
     /// `[out, in]`: Burn's `[i, j]` is the checkpoint's `[j, i]`.
-    pub(crate) fn weight(&self, name: &str, expected: [usize; 2], device: &Device) -> Param<Tensor<2>> {
+    pub(crate) fn weight(
+        &self,
+        name: &str,
+        expected: [usize; 2],
+        device: &Device,
+    ) -> Param<Tensor<2>> {
         let [in_, out] = expected;
         let values = self.values(name, &[out, in_]);
         let values: &[f32] = &values;

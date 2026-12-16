@@ -22,11 +22,12 @@
 use crate::alignment::AlignedPosition;
 use crate::anarcii::postprocess;
 use crate::anarcii::tokenizer::encode;
-use crate::anarcii::{Failure, MAX_SEQUENCE_LENGTH, ModelKind, ModelNumbering};
+use crate::anarcii::{Failure, ModelKind, ModelNumbering};
 use crate::nat::weights;
+use crate::nat::weights::max_residues;
 use crate::nat::{
-    CHAIN_LETTERS, CHAIN_SLOT, Chain, EOS, INSERTION, LAST_CHAIN_LETTER, NatNumbering, NatOptions,
-    OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT, Species, chain_id, chain_of_id,
+    chain_id, chain_of_id, Chain, NatNumbering, NatOptions, Species, CHAIN_LETTERS, CHAIN_SLOT,
+    EOS, INSERTION, LAST_CHAIN_LETTER, OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT,
 };
 
 /// The cost, in log-probability units, of the DP's SKIP transition once a position has
@@ -211,7 +212,7 @@ pub(crate) fn time_end_to_end(
     let options = NatOptions::default();
     let mut by_length: BTreeMap<usize, Vec<Vec<u16>>> = BTreeMap::new();
     for sequence in sequences {
-        if sequence.len() > MAX_SEQUENCE_LENGTH {
+        if sequence.len() > max_residues() {
             continue;
         }
         let src = encode(sequence);
@@ -265,10 +266,11 @@ pub(crate) fn time_end_to_end(
 pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering, Failure> {
     // The model reads a bounded context, so anything longer is refused before it runs,
     // as the ANARCII backend refuses it.
-    if sequence.len() > MAX_SEQUENCE_LENGTH {
+    let maximum = max_residues();
+    if sequence.len() > maximum {
         return Err(Failure {
             score: 0.0,
-            reason: format!("Sequence is longer than {MAX_SEQUENCE_LENGTH} residues."),
+            reason: format!("Sequence is longer than {maximum} residues."),
         });
     }
 
@@ -960,10 +962,10 @@ mod tests {
 
     #[test]
     fn a_sequence_past_the_limit_is_refused_before_the_model_runs() {
-        let sequence = "A".repeat(MAX_SEQUENCE_LENGTH + 1);
+        let sequence = "A".repeat(max_residues() + 1);
         let failure = align(&sequence, &NatOptions::default()).expect_err("a long sequence");
         assert_eq!(failure.score, 0.0);
-        assert!(failure.reason.contains(&MAX_SEQUENCE_LENGTH.to_string()));
+        assert!(failure.reason.contains(&max_residues().to_string()));
     }
 
     #[test]

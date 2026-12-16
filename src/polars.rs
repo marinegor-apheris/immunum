@@ -1,14 +1,14 @@
-use crate::annotator::{Annotator, NumberingResult, SegmentResult, per_domain};
+use crate::annotator::{per_domain, Annotator, NumberingResult, SegmentResult};
 use crate::error::SequenceError;
 use crate::numbering::SEGMENT_NAMES;
 use crate::types::Position;
 use polars::prelude::*;
 use polars_arrow::bitmap::MutableBitmap;
 use polars_arrow::offset::Offsets;
-use polars_core::POOL;
 use polars_core::utils::rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use pyo3_polars::PolarsAllocator;
+use polars_core::POOL;
 use pyo3_polars::derive::polars_expr;
+use pyo3_polars::PolarsAllocator;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::io::Write;
 

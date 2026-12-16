@@ -2,9 +2,9 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
-use crate::alignment::{AlignBuffer, AlignedPosition, Alignment, align};
+use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
 use crate::error::{Error, Result, SequenceError};
-use crate::numbering::{SEGMENT_NAMES, apply_numbering, segment as segment_positions};
+use crate::numbering::{apply_numbering, segment as segment_positions, SEGMENT_NAMES};
 use crate::scoring::ScoringMatrix;
 use crate::types::{Chain, Method, Position, Scheme};
 
@@ -328,11 +328,29 @@ impl Annotator {
     /// too short and the residues around it hold no domain either.
     pub fn domains(&self, sequence: &str) -> Result<Vec<Domain>, SequenceError> {
         validate_sequence(sequence)?;
+        if let Some(window) = self.window_for(sequence) {
+            return self.windowed_domains(sequence, window);
+        }
         let best = self.best_domain(sequence)?;
         let best_length = best.query_end + 1 - best.query_start;
+        let mut domains = self.search_part(sequence, best, 0..sequence.len());
+        if domains.is_empty() {
+            return Err(SequenceError::DomainTooShort {
+                length: best_length,
+                minimum: MIN_SEQUENCE_LENGTH,
+            });
+        }
+        domains.sort_by_key(|domain| domain.query_start);
+        for i in 1..domains.len() {
+            domains[i - 1].tail_limit = domains[i].query_start;
+        }
+        Ok(domains)
+    }
 
-        // Every confident alignment found, with the part of the sequence it was the best of
-        let mut found = vec![(best, 0..sequence.len())];
+    // Every confident alignment found in `part`, whose best alignment is `best`, with the part of the
+    // sequence each was the best of; see `domains`.
+    fn search_part(&self, sequence: &str, best: Domain, part: Range<usize>) -> Vec<Domain> {
+        let mut found = vec![(best, part)];
         let mut domains = Vec::new();
         while let Some((domain, part)) = found.pop() {
             for side in [
@@ -348,22 +366,122 @@ impl Annotator {
                     }
                 }
             }
-            if domain.query_end + 1 - domain.query_start >= MIN_SEQUENCE_LENGTH {
+            if domain.confidence >= self.min_confidence
+                && domain.query_end + 1 - domain.query_start >= MIN_SEQUENCE_LENGTH
+            {
                 domains.push(domain);
             }
         }
-        if domains.is_empty() {
-            return Err(SequenceError::DomainTooShort {
-                length: best_length,
-                minimum: MIN_SEQUENCE_LENGTH,
-            });
-        }
+        domains
+    }
 
-        domains.sort_by_key(|domain| domain.query_start);
-        for i in 1..domains.len() {
-            domains[i - 1].tail_limit = domains[i].query_start;
+    // The window the `nat` model reads `sequence` in, when the sequence is longer than one pass
+    #[cfg(feature = "anarcii")]
+    fn window_for(&self, sequence: &str) -> Option<usize> {
+        let window = crate::nat::max_residues();
+        (self.method.is_nat() && sequence.len() > window).then_some(window)
+    }
+
+    #[cfg(not(feature = "anarcii"))]
+    fn window_for(&self, _sequence: &str) -> Option<usize> {
+        None
+    }
+
+    /// The domains of a sequence longer than the model's context: windows of `window` residues
+    /// overlapping by half are numbered on their own (each by the search of [`Annotator::domains`]),
+    /// the domains a window numbered completely are kept, and of the overlapping ones the most
+    /// confident wins, so the result is non-overlapping and ordered by position.
+    ///
+    /// A domain touching the edge of a window the sequence goes on past may be cut by it, so only the
+    /// window that holds it away from its edges can report it: the window stride is half a window, so
+    /// a domain up to half a window long is complete in at least one window.
+    fn windowed_domains(
+        &self,
+        sequence: &str,
+        window: usize,
+    ) -> Result<Vec<Domain>, SequenceError> {
+        let stride = window / 2;
+        let mut starts: Vec<usize> = (0..sequence.len().saturating_sub(window))
+            .step_by(stride)
+            .collect();
+        starts.push(sequence.len() - window);
+        let mut candidates = Vec::new();
+        let mut first_error = None;
+        for start in starts {
+            let part = start..start + window;
+            match self.aligned_domain(sequence, part.clone()) {
+                Ok(best) => {
+                    // A window's best reading may be a fragment cut by its edge, below the minimum
+                    // confidence, with a complete domain beside it: the sides are searched anyway.
+                    if best.confidence < self.min_confidence {
+                        first_error.get_or_insert(SequenceError::LowConfidence {
+                            confidence: best.confidence,
+                            threshold: self.min_confidence,
+                        });
+                    }
+                    for domain in self.search_part(sequence, best, part.clone()) {
+                        let cut_left = part.start > 0 && domain.query_start == part.start;
+                        let cut_right =
+                            part.end < sequence.len() && domain.query_end + 1 == part.end;
+                        if !cut_left && !cut_right {
+                            candidates.push(domain);
+                        }
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
-        Ok(domains)
+        // A domain overlapping a kept one is the same domain seen from another window, or a worse
+        // reading of the same residues.
+        // The best-supported first: confidence times residues numbered, so a complete domain beats a
+        // fragment of it that a window's edge cut, and a window's clean reading beats its cut one.
+        let support = |domain: &Domain| {
+            domain.confidence * (domain.query_end + 1 - domain.query_start) as f32
+        };
+        candidates.sort_by(|a, b| support(b).total_cmp(&support(a)));
+        let mut kept: Vec<Domain> = Vec::new();
+        for domain in candidates {
+            if kept.iter().all(|other| {
+                domain.query_end < other.query_start || other.query_end < domain.query_start
+            }) {
+                kept.push(domain);
+            }
+        }
+        // A window holding a cut fragment beside a whole domain can read them as one muddle, and so
+        // miss the whole one: the gaps between the domains kept are numbered on their own, as the
+        // residues around a domain are in a sequence of one context.
+        loop {
+            kept.sort_by_key(|domain| domain.query_start);
+            let mut edges = vec![0];
+            for domain in &kept {
+                edges.extend([domain.query_start, domain.query_end + 1]);
+            }
+            edges.push(sequence.len());
+            let before = kept.len();
+            for gap in edges.chunks(2).map(|pair| pair[0]..pair[1]) {
+                if gap.len() >= MIN_SEQUENCE_LENGTH && gap.len() <= window {
+                    if let Ok(best) = self.aligned_domain(sequence, gap.clone()) {
+                        kept.extend(self.search_part(sequence, best, gap));
+                    }
+                }
+            }
+            if kept.len() == before {
+                break;
+            }
+        }
+        if kept.is_empty() {
+            return Err(first_error.unwrap_or(SequenceError::DomainTooShort {
+                length: 0,
+                minimum: MIN_SEQUENCE_LENGTH,
+            }));
+        }
+        kept.sort_by_key(|domain| domain.query_start);
+        for i in 1..kept.len() {
+            kept[i - 1].tail_limit = kept[i].query_start;
+        }
+        Ok(kept)
     }
 
     fn best_domain(&self, sequence: &str) -> Result<Domain, SequenceError> {
@@ -407,10 +525,14 @@ impl Annotator {
         part: Range<usize>,
         method: Method,
     ) -> Result<Domain, SequenceError> {
-        use crate::anarcii::{SCORE_SCALE, align, number};
+        use crate::anarcii::{align, number, SCORE_SCALE};
 
         let residues = &sequence[part.clone()];
-        let maximum = crate::anarcii::MAX_SEQUENCE_LENGTH;
+        let maximum = if method.is_nat() {
+            crate::nat::max_residues()
+        } else {
+            crate::anarcii::MAX_SEQUENCE_LENGTH
+        };
         if residues.len() > maximum {
             return Err(SequenceError::SequenceTooLong {
                 length: residues.len(),
@@ -696,17 +818,8 @@ impl NumberingResult {
     fn segment_within(&self, sequence: &str, span: Range<usize>) -> SegmentResult {
         let numbered = &sequence[self.query_start..=self.query_end];
         let mut map = segment_positions(&self.positions, numbered, self.scheme, self.chain);
-        let [
-            mut prefix,
-            fr1,
-            cdr1,
-            fr2,
-            cdr2,
-            fr3,
-            cdr3,
-            fr4,
-            mut postfix,
-        ] = SEGMENT_NAMES.map(|name| map.remove(name).unwrap_or_default());
+        let [mut prefix, fr1, cdr1, fr2, cdr2, fr3, cdr3, fr4, mut postfix] =
+            SEGMENT_NAMES.map(|name| map.remove(name).unwrap_or_default());
         prefix.insert_str(0, &sequence[span.start..self.query_start]);
         postfix.push_str(&sequence[self.query_end + 1..span.end]);
 
@@ -1008,6 +1121,40 @@ mod tests {
             spans(&format!("{FULL_IGH}{LINKER}{KAPPA}")),
             vec![(0, 118, Chain::IGH), (134, 246, Chain::IGK)]
         );
+    }
+
+    // A sequence longer than the model's context is numbered in overlapping windows, and the
+    // domains each window numbered whole are returned once, in order.
+    #[cfg(feature = "anarcii")]
+    #[test]
+    fn nat_finds_every_domain_of_a_sequence_longer_than_its_context() {
+        // Heavy-linker-kappa-linker units, until the sequence is more than one context long
+        let unit = format!("{FULL_IGH}{LINKER}{KAPPA}{LINKER}");
+        let repeats = crate::nat::max_residues() / unit.len() + 2;
+        let sequence = unit.repeat(repeats);
+        assert!(sequence.len() > crate::nat::max_residues());
+        let annotator =
+            Annotator::with_method(ANTIBODY_CHAINS, Scheme::IMGT, None, Method::NatCpu).unwrap();
+        let domains = annotator.domains(&sequence).unwrap();
+        let found: Vec<_> = domains
+            .iter()
+            .map(|domain| (domain.query_start, domain.query_end, domain.chain))
+            .collect();
+        assert_eq!(found.len(), 2 * repeats, "{found:?}");
+        let starts = (0..repeats).flat_map(|i| {
+            [
+                i * unit.len(),
+                i * unit.len() + FULL_IGH.len() + LINKER.len(),
+            ]
+        });
+        for (domain, start) in found.iter().zip(starts) {
+            assert!(domain.0.abs_diff(start) <= 2, "{found:?}");
+        }
+        assert!(found
+            .iter()
+            .enumerate()
+            .all(|(i, domain)| { domain.2 == if i % 2 == 0 { Chain::IGH } else { Chain::IGK } }));
+        assert!(found.windows(2).all(|pair| pair[0].1 < pair[1].0));
     }
 
     #[test]

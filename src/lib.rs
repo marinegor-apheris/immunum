@@ -75,12 +75,12 @@ pub mod numbering;
 pub mod scoring;
 pub mod types;
 
+#[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
+pub mod cli;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod io;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod validation;
-#[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
-pub mod cli;
 
 pub use numbering::aho;
 pub use numbering::chothia;
@@ -115,7 +115,12 @@ pub(crate) mod nat;
 /// Times the single-pass model's batched forward pass; for `examples/nat_gpu_bench.rs`.
 #[cfg(feature = "anarcii")]
 #[doc(hidden)]
-pub fn nat_forward_seconds(sequences: &[String], batch_size: usize, repeats: usize, cuda: bool) -> f64 {
+pub fn nat_forward_seconds(
+    sequences: &[String],
+    batch_size: usize,
+    repeats: usize,
+    cuda: bool,
+) -> f64 {
     nat::time_forward(sequences, batch_size, repeats, cuda)
 }
 
@@ -123,7 +128,12 @@ pub fn nat_forward_seconds(sequences: &[String], batch_size: usize, repeats: usi
 /// Viterbi and post-processing. Returns the seconds and the number of numbered sequences.
 #[cfg(feature = "anarcii")]
 #[doc(hidden)]
-pub fn nat_end_to_end_seconds(sequences: &[String], batch_size: usize, repeats: usize, cuda: bool) -> (f64, usize) {
+pub fn nat_end_to_end_seconds(
+    sequences: &[String],
+    batch_size: usize,
+    repeats: usize,
+    cuda: bool,
+) -> (f64, usize) {
     nat::time_end_to_end(sequences, batch_size, repeats, cuda)
 }
 

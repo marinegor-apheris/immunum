@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 use burn::tensor::Device;
 
-use crate::anarcii::model::{Encoder, HIDDEN, MAX_LENGTH};
+use crate::anarcii::model::{Encoder, HIDDEN};
 use crate::anarcii::weights::Tensors;
 use crate::nat::model::NatModel;
 use crate::nat::{INPUT_VOCAB, OUTPUT_VOCAB};
@@ -26,14 +26,12 @@ use crate::nat::{INPUT_VOCAB, OUTPUT_VOCAB};
 struct Checkpoint {
     manifest: &'static [u8],
     data: &'static [u8],
-    parameters: usize,
     layers: usize,
 }
 
 const NAT: Checkpoint = Checkpoint {
     manifest: include_bytes!("../../resources/nat/nat_4_4_128_512.json"),
     data: include_bytes!("../../resources/nat/nat_4_4_128_512.f32"),
-    parameters: 842_516,
     layers: 4,
 };
 
@@ -149,9 +147,48 @@ pub(crate) fn embedded_transitions() -> &'static [u8] {
     include_bytes!("../../resources/nat/transitions.json")
 }
 
+/// The rows of the learned position table, read from the manifest's tensor list: the
+/// checkpoint decides how long a sequence the model can read, not a constant.
+pub(crate) fn position_rows() -> usize {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(NAT.manifest).expect("the weight manifest is not JSON");
+    manifest["tensors"]
+        .as_array()
+        .expect("the manifest has no `tensors` list")
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some("encoder.pos_embedding.weight"))
+        .and_then(|entry| entry["shape"][0].as_u64())
+        .expect("the manifest has no position table") as usize
+}
+
+/// The parameters the manifest declares: the sum of its tensors' shapes.
+fn declared_parameters() -> usize {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(NAT.manifest).expect("the weight manifest is not JSON");
+    manifest["tensors"]
+        .as_array()
+        .expect("the manifest has no `tensors` list")
+        .iter()
+        .map(|entry| {
+            entry["shape"]
+                .as_array()
+                .expect("every tensor has a shape")
+                .iter()
+                .map(|dim| dim.as_u64().expect("a dimension") as usize)
+                .product::<usize>()
+        })
+        .sum()
+}
+
+/// The longest sequence the model reads in one pass: the position table holds the residues
+/// plus `<SOS>`, `<EOS>` and the two slots, with six rows to spare.
+pub(crate) fn max_residues() -> usize {
+    position_rows() - 10
+}
+
 /// The model, filled from the embedded weights.
 pub(crate) fn load(device: &Device) -> NatModel {
-    let tensors = Tensors::read(NAT.manifest, NAT.data, NAT.parameters);
+    let tensors = Tensors::read(NAT.manifest, NAT.data, declared_parameters());
     let layers =
         usize::try_from(manifest_layers(NAT.manifest)).expect("the layer count is positive");
     assert_eq!(
@@ -162,7 +199,11 @@ pub(crate) fn load(device: &Device) -> NatModel {
     NatModel {
         encoder: Encoder {
             tok_embedding: tensors.embedding("encoder.tok_embedding.weight", INPUT_VOCAB, device),
-            pos_embedding: tensors.embedding("encoder.pos_embedding.weight", MAX_LENGTH, device),
+            pos_embedding: tensors.embedding(
+                "encoder.pos_embedding.weight",
+                position_rows(),
+                device,
+            ),
             layers: (0..layers)
                 .map(|index| tensors.encoder_layer(index, device))
                 .collect(),
@@ -203,21 +244,7 @@ mod tests {
         assert_eq!(value["kind"].as_str(), Some("nat"));
         assert_eq!(value["layers"].as_i64(), Some(NAT.layers as i64));
 
-        let declared: usize = value["tensors"]
-            .as_array()
-            .expect("the manifest has a `tensors` list")
-            .iter()
-            .map(|entry| {
-                entry["shape"]
-                    .as_array()
-                    .expect("every tensor has a shape")
-                    .iter()
-                    .map(|dim| dim.as_u64().expect("a dimension") as usize)
-                    .product::<usize>()
-            })
-            .sum();
-        assert_eq!(declared, NAT.parameters);
-        assert_eq!(NAT.data.len(), NAT.parameters * 4);
+        assert_eq!(NAT.data.len(), declared_parameters() * 4);
     }
 
     #[test]
@@ -231,7 +258,7 @@ mod tests {
         );
         assert_eq!(
             model.encoder.pos_embedding.weight.dims(),
-            [MAX_LENGTH, HIDDEN]
+            [position_rows(), HIDDEN]
         );
         assert_eq!(model.fc_out.weight.dims(), [HIDDEN, OUTPUT_VOCAB]);
     }

@@ -71,13 +71,17 @@ impl ScoringMatrix {
             };
             if let Some(last) = previous {
                 for skipped in last.saturating_add(1)..position {
-                    if let Some(skipped) = by_position[usize::from(skipped)].filter(|p| p.counts_for_confidence) {
+                    if let Some(skipped) =
+                        by_position[usize::from(skipped)].filter(|p| p.counts_for_confidence)
+                    {
                         score += skipped.gap_penalty;
                         maximum += skipped.max_score;
                     }
                 }
             }
-            if let Some(scores) = by_position[usize::from(position)].filter(|p| p.counts_for_confidence) {
+            if let Some(scores) =
+                by_position[usize::from(position)].filter(|p| p.counts_for_confidence)
+            {
                 score += scores.score_for(residue.to_ascii_uppercase());
                 maximum += scores.max_score;
             }
@@ -117,14 +121,23 @@ mod tests {
         let heavy = "QVTLKESGPTLVKPTQTLTLTCTFSGFSLRTSRVGVSWIRQPPGKALEWLAHIYWDDDKRYNPSLKSRLTISKDTSKNQVVLTMTNMDPVDTATYYCARRGFYGRKYEVNHFDYWGQGTTVTVSS";
         let kappa = "DIVMTQSPDSLAVSLGERATINCKSSQSVLYSSNSKNYLAWYQDKPGQPPKLLIYWASTRESGVPDRFSGSGSGTDFTLTISSLQAEDVAVYYCQQYYSTPYSFGQGTKLEIK";
         let odd = "IVLTQSPAIMSASLGEEITLTCSASSSVNYMHWYQQKSGTSPKLLIYTTSNLASGVPSRFSGSGSGTFYSLTISSVEAEDAADYYCHQWSSYPTFGGGTKLEIK";
-        for (chain, sequence) in [(Chain::IGH, heavy), (Chain::IGK, kappa), (Chain::IGH, kappa), (Chain::IGK, odd)] {
+        for (chain, sequence) in [
+            (Chain::IGH, heavy),
+            (Chain::IGK, kappa),
+            (Chain::IGH, kappa),
+            (Chain::IGK, odd),
+        ] {
             // Flanks too: they are insertions and add nothing.
             let query = format!("GSGS{sequence}AAAA");
             let matrix = ScoringMatrix::load(chain);
             let alignment = align(&query, &matrix.positions, None);
-            let expected = (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0);
+            let expected =
+                (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0);
             let got = matrix.numbering_confidence(query.as_bytes(), &alignment.positions);
-            assert!((got - expected).abs() < 1e-5, "{chain:?}: {got} vs {expected}");
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "{chain:?}: {got} vs {expected}"
+            );
         }
     }
 
