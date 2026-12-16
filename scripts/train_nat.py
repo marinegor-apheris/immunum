@@ -2561,8 +2561,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=512,
         help=f"the context cap: longest sequence trained on and the learned position table "
-        f"(max + 10 rows; default 512; the teacher labels at most 200 residues, so longer rows "
-        f"come from the neighbour augmentation). A larger value than the --init checkpoint's "
+        f"(max + 10 rows; default 512; the corpus rows are at most 200 residues, so longer "
+        f"rows come from the neighbour augmentation). A larger value than the --init checkpoint's "
         "grows the table: the new rows start from the mean of the trained rows plus noise",
     )
     parser.add_argument(
