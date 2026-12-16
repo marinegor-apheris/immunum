@@ -15,9 +15,11 @@ Output, one row per input row (`positions` is aligned to `sequence`):
 Routing (see README of the corpus): naive immunum (its Polars plugin, auto-detects all chains, no hint from the
 label) for
 everything except
-  * camelid IGH (camel, alpaca): immunum was validated on human and mouse only and its nanobody segments
+  * camelid and bovine IGH (camel, alpaca, cow; immunum stops at IMGT 105 on bovine ultralong CDR3s): immunum was validated on human and mouse only and its nanobody segments
     differ most from ANARCI's -> ANARCII "antibody" model. NOT the "vhh" seq_type: ANARCII aliases that to
     its shark model.
+  * TRG: immunum stops at IMGT 127 on TRG with a constant region after it (92k of 95k GenAIRR rows), where ANARCII numbers the
+    first constant-region residue 128 -> ANARCII "tcr" model.
   * TRA: immunum's weakest benchmark row (88% of sequences exactly right) and it calls 53% of 300 OTS human
     TRA sequences TRD where ANARCII's TCR model calls all of them TRA -> ANARCII "tcr" model.
   * VNAR: immunum has no VNAR consensus -> ANARCII "shark" model.
@@ -33,8 +35,8 @@ from pathlib import Path
 import polars as pl
 
 FALLBACK_CONFIDENCE = 0.5
-ANARCII_ROUTE = {("igh", "camel"), ("igh", "alpaca")}  # (chain, species); chains in ANARCII_CHAINS: any species
-ANARCII_CHAINS = {"vnar", "tca"}
+ANARCII_ROUTE = {("igh", "camel"), ("igh", "alpaca"), ("igh", "cow")}  # (chain, species); chains in ANARCII_CHAINS: any species
+ANARCII_CHAINS = {"vnar", "tca", "tcg"}
 MIN_DOMAIN = 50  # both tools refuse shorter input (CDR3-only rows)
 CHUNK = 100_000
 
