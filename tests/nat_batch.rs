@@ -1,0 +1,218 @@
+//! Batched `nat` numbering against numbering one sequence at a time, and the GPU against the CPU.
+//!
+//! `Annotator::number_many` runs the sequences of a batch together, padded to one width with the
+//! padding masked in the encoder. Every row must come out as the sequence alone does. Confidences
+//! may differ in the last float digits, so they are compared with a tolerance.
+
+#![cfg(feature = "anarcii")]
+
+use std::path::Path;
+
+use immunum::{Annotator, Chain, Method, NumberingResult, Scheme, SequenceError};
+use serde_json::Value;
+
+type Outcome = Result<NumberingResult, SequenceError>;
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(name)
+}
+
+fn golden_sequences(name: &str) -> Vec<String> {
+    std::fs::read_to_string(fixture(name))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let value: Value = serde_json::from_str(line).unwrap();
+            value["sequence"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+fn validation_sequences(name: &str, step: usize) -> Vec<String> {
+    std::fs::read_to_string(fixture(&format!("validation/{name}")))
+        .unwrap()
+        .lines()
+        .skip(1)
+        .step_by(step)
+        .map(|line| line.split(',').nth(1).unwrap().to_string())
+        .collect()
+}
+
+fn describe(sequence: &str, outcome: &Outcome) -> String {
+    match outcome {
+        Ok(result) => format!(
+            "{} {}..={} {:?}",
+            result.chain,
+            result.query_start,
+            result.query_end,
+            result
+                .residues(sequence)
+                .unwrap()
+                .map(|(position, residue)| format!("{position}{residue}"))
+                .collect::<Vec<_>>()
+        ),
+        Err(error) => format!("error {} {error}", error.kind()),
+    }
+}
+
+fn assert_same(label: &str, sequence: &str, alone: &Outcome, batched: &Outcome) {
+    assert_eq!(
+        describe(sequence, alone),
+        describe(sequence, batched),
+        "{label}: {sequence}"
+    );
+    if let (Ok(a), Ok(b)) = (alone, batched) {
+        assert!(
+            (a.confidence - b.confidence).abs() < 1e-4,
+            "{label}: confidence {} alone, {} batched, for {sequence}",
+            a.confidence,
+            b.confidence
+        );
+    }
+}
+
+const ALL: [Chain; 7] = [
+    Chain::IGH,
+    Chain::IGK,
+    Chain::IGL,
+    Chain::TRA,
+    Chain::TRB,
+    Chain::TRG,
+    Chain::TRD,
+];
+
+fn annotator(method: Method, chains: &[Chain]) -> Annotator {
+    Annotator::with_method(chains, Scheme::IMGT, Some(0.0), method).unwrap()
+}
+
+const GOLDEN: [&str; 4] = [
+    "anarcii_golden.jsonl",
+    "anarcii_tcr_golden.jsonl",
+    "anarcii_vnar_golden.jsonl",
+    "anarcii_antibody_speed_golden.jsonl",
+];
+
+/// Every golden sequence, plus invalid, empty, over-limit and short non-antibody ones
+fn mixed_batch() -> Vec<String> {
+    let mut sequences: Vec<String> = GOLDEN.iter().flat_map(|g| golden_sequences(g)).collect();
+    sequences.push("QVQLVQ*".to_string());
+    sequences.push("A".repeat(250));
+    sequences.push("GSGSGSGSGSGSGSGSGSGSGSGSGSGS".to_string());
+    sequences.push(String::new());
+    sequences
+}
+
+fn check_batch(annotator: &Annotator, label: &str, sequences: &[String]) {
+    let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
+    let batched = annotator.number_many(&refs);
+    assert_eq!(batched.len(), sequences.len(), "{label}");
+    for (sequence, batched) in sequences.iter().zip(&batched) {
+        assert_same(label, sequence, &annotator.number(sequence), batched);
+    }
+}
+
+#[test]
+fn a_batch_of_different_lengths_numbers_like_each_sequence_alone() {
+    for method in [Method::Nat, Method::NatCpu] {
+        check_batch(&annotator(method, &ALL), method.name(), &mixed_batch());
+    }
+    // A chain restriction goes through the batch too
+    check_batch(
+        &annotator(Method::Nat, &[Chain::IGH]),
+        "nat IGH",
+        &mixed_batch(),
+    );
+}
+
+#[test]
+fn a_batch_keeps_the_order_whatever_the_lengths() {
+    let sequences = mixed_batch();
+    let reversed: Vec<String> = sequences.iter().rev().cloned().collect();
+    let annotator = annotator(Method::Nat, &ALL);
+    let forward: Vec<&str> = sequences.iter().map(String::as_str).collect();
+    let backward: Vec<&str> = reversed.iter().map(String::as_str).collect();
+    let (a, b) = (
+        annotator.number_many(&forward),
+        annotator.number_many(&backward),
+    );
+    for (index, sequence) in sequences.iter().enumerate() {
+        assert_same(
+            "order",
+            sequence,
+            &a[index],
+            &b[sequences.len() - 1 - index],
+        );
+    }
+}
+
+#[test]
+fn an_empty_batch_and_a_batch_of_one() {
+    let annotator = annotator(Method::Nat, &ALL);
+    assert!(annotator.number_many(&[]).is_empty());
+    let sequence = golden_sequences("anarcii_golden.jsonl").remove(0);
+    check_batch(&annotator, "one", &[sequence]);
+}
+
+#[test]
+fn errors_come_back_per_sequence() {
+    let annotator = annotator(Method::Nat, &ALL);
+    let good = golden_sequences("anarcii_golden.jsonl").remove(0);
+    let long = "A".repeat(250);
+    let results = annotator.number_many(&[&good, "QVQLVQ*", &long, "", &good]);
+    assert!(results[0].is_ok() && results[4].is_ok());
+    assert_eq!(
+        results[1].as_ref().err().unwrap().kind(),
+        "invalid_sequence"
+    );
+    assert_eq!(
+        results[2].as_ref().err().unwrap().kind(),
+        "sequence_too_long"
+    );
+    assert!(results[3].is_err());
+}
+
+#[test]
+fn the_validation_sets_number_alike_in_batches() {
+    // More sequences than one CPU batch holds, so several chunks run
+    for file in ["ab_H_imgt.csv", "ab_K_imgt.csv", "tcr_B_imgt.csv"] {
+        check_batch(
+            &annotator(Method::Nat, &ALL),
+            file,
+            &validation_sequences(file, 12),
+        );
+    }
+}
+
+/// `nat:gpu`, when this build and machine have a GPU: the same numbering as the CPU, in batches
+/// and one at a time. Without one, building the annotator is the error.
+#[test]
+fn the_gpu_numbers_like_the_cpu_or_refuses_up_front() {
+    match Annotator::with_method(&ALL, Scheme::IMGT, Some(0.0), Method::NatGpu) {
+        Err(error) => {
+            assert_eq!(error.kind(), "device_unavailable", "{error}");
+            assert!(error.to_string().contains("nat:gpu"), "{error}");
+        }
+        Ok(gpu) => {
+            let cpu = annotator(Method::NatCpu, &ALL);
+            let mut sequences = mixed_batch();
+            sequences.extend(validation_sequences("ab_H_imgt.csv", 40));
+            let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
+            let on_cpu = cpu.number_many(&refs);
+            let on_gpu = gpu.number_many(&refs);
+            for ((sequence, a), b) in sequences.iter().zip(&on_cpu).zip(&on_gpu) {
+                assert_same("nat:gpu", sequence, a, b);
+            }
+            for sequence in sequences.iter().take(6) {
+                assert_same(
+                    "nat:gpu one",
+                    sequence,
+                    &cpu.number(sequence),
+                    &gpu.number(sequence),
+                );
+            }
+        }
+    }
+}

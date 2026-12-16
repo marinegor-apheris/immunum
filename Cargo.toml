@@ -151,6 +151,12 @@ path = "benches/anarcii_benchmark.rs"
 harness = false
 required-features = ["anarcii"]
 
+# `nat` numbering of a FASTA file: the per-sequence loop against `number_many`, CPU and GPU
+[[example]]
+name = "nat_many_bench"
+path = "examples/nat_many_bench.rs"
+required-features = ["anarcii"]
+
 # See the `burn` dependency: without this, unoptimised builds fail on ARM64 processors without
 # half-precision arithmetic. Profile settings apply only when immunum is the package being built.
 [profile.dev.package.gemm-f16]

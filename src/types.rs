@@ -284,17 +284,18 @@ pub enum Method {
     /// built with infilled into the chain call. Numbers every chain the corpus
     /// covers, antibody and TCR alike.
     ///
-    /// `nat` picks its device by where it runs: the GPU when this build has a GPU backend and
-    /// one is present, from plain Python, and the CPU from a Polars expression, where the
-    /// rows already run in parallel on the cores. `nat:cpu` and `nat:gpu` force a device;
-    /// `nat:gpu` is an error, before any sequence is numbered, when there is no GPU to use.
+    /// Plain `nat` always runs on the CPU, as `nat:cpu` does. The GPU is used only by the
+    /// explicit `nat:gpu`, which pays off with `Annotator::number_many`; it is an error, before
+    /// any sequence is numbered, when there is no GPU to use, and a Polars expression refuses it.
     #[strum(to_string = "nat", serialize = "nat", ascii_case_insensitive)]
     Nat,
-    /// The single-pass model, forced onto the CPU (Burn's `flex` backend with its SIMD kernels).
+    /// The single-pass model on the CPU (Burn's `flex` backend with its SIMD kernels), a
+    /// synonym of plain `nat`.
     #[strum(to_string = "nat:cpu", serialize = "nat:cpu", ascii_case_insensitive)]
     NatCpu,
-    /// The single-pass model, forced onto the GPU: CUDA, Metal, ROCm or Vulkan, whichever this
-    /// build has and Burn finds first. An error when there is none.
+    /// The single-pass model on the GPU, only when asked for by name: CUDA, Metal, ROCm or
+    /// Vulkan, whichever this build has and Burn finds first. An error when there is none, and
+    /// a Polars expression refuses it.
     #[strum(to_string = "nat:gpu", serialize = "nat:gpu", ascii_case_insensitive)]
     NatGpu,
 

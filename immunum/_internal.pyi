@@ -31,7 +31,7 @@ class _Annotator:
             rules after the model) or the ``"burn_*"`` methods (the model as a plain aligner),
             each with antibody, TCR and VNAR variants. ``"anarcii"``/``"anarcii_legacy"``
             alias ``"anarcii_antibody"`` and ``"burn"`` aliases ``"burn_antibody"``.
-            ``"nat"`` is the single-pass model; ``"nat:cpu"`` and ``"nat:gpu"`` pin its device.
+            ``"nat"`` is the single-pass model, on the CPU like ``"nat:cpu"``; ``"nat:gpu"`` runs it on the GPU.
         """
         ...
     def number(self, sequence: str): ...

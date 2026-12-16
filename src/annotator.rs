@@ -154,16 +154,15 @@ pub struct Annotator {
 }
 
 impl Annotator {
-    /// This annotator as a Polars expression runs it: `nat` there means `nat:cpu`, because the
-    /// rows already run in parallel on the cores and a GPU shared by every thread is slower,
-    /// and an explicit `nat:gpu` is checked again, as an annotator read back from bytes has not
-    /// been through [`Annotator::with_method`] on this machine.
+    /// This annotator as a Polars expression runs it: `nat` there means `nat:cpu`, and a `:gpu`
+    /// method, `nat:gpu` included, is refused even when a GPU exists, because the rows of an
+    /// expression already run in parallel on the cores.
     #[cfg_attr(not(feature = "polars"), allow(dead_code))]
     pub(crate) fn for_polars(mut self) -> Result<Self> {
         // A GPU for the ANARCII models is for the plain Python interface only: it pays off
         // when one call numbers many sequences together, while the rows of an expression
         // already run on every core, one sequence at a time.
-        if self.method.is_gpu_model() {
+        if self.method.is_gpu_model() || self.method == Method::NatGpu {
             return Err(Error::DeviceUnavailable {
                 method: self.method,
                 reason: format!(
@@ -177,15 +176,6 @@ impl Annotator {
         }
         if self.method == Method::Nat {
             self.method = Method::NatCpu;
-        }
-        #[cfg(feature = "anarcii")]
-        if self.method == Method::NatGpu {
-            if let Err(reason) = crate::nat::gpu_status() {
-                return Err(Error::DeviceUnavailable {
-                    method: self.method,
-                    reason: reason.clone(),
-                });
-            }
         }
         Ok(self)
     }
@@ -304,12 +294,72 @@ impl Annotator {
     /// sequence after the other.
     pub fn number_many(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
         #[cfg(feature = "anarcii")]
-        if self.method.uses_model() && !self.method.is_nat() {
-            return self.number_many_with_model(sequences);
+        if self.method.uses_model() {
+            return if self.method.is_nat() {
+                self.number_many_nat(sequences)
+            } else {
+                self.number_many_with_model(sequences)
+            };
         }
         sequences
             .iter()
             .map(|sequence| self.number(sequence))
+            .collect()
+    }
+
+    /// [`number_many`](Self::number_many) for the `nat` models: the sequences that fit the
+    /// model run together in padded batches, then each gets the steps `number` takes.
+    #[cfg(feature = "anarcii")]
+    fn number_many_nat(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
+        let mut results: Vec<Option<Result<NumberingResult, SequenceError>>> =
+            (0..sequences.len()).map(|_| None).collect();
+        let maximum = crate::nat::max_residues();
+        let mut runnable = Vec::new();
+        for (index, sequence) in sequences.iter().enumerate() {
+            if let Err(error) = validate_sequence(sequence) {
+                results[index] = Some(Err(error));
+            } else if sequence.len() > maximum {
+                results[index] = Some(Err(SequenceError::SequenceTooLong {
+                    length: sequence.len(),
+                    maximum,
+                }));
+            } else {
+                runnable.push(index);
+            }
+        }
+        let residues: Vec<&str> = runnable.iter().map(|&index| sequences[index]).collect();
+        let options = crate::nat::NatOptions {
+            allowed_chains: self.chains.clone(),
+            allowed_species: None,
+            device: self.method.model_device(),
+        };
+        let numberings = crate::nat::align_many(&residues, &options);
+        for (&index, numbering) in runnable.iter().zip(numberings) {
+            let sequence = sequences[index];
+            results[index] = Some(
+                numbering
+                    .map_err(|failure| SequenceError::ModelDeclined {
+                        score: failure.score,
+                        reason: failure.reason,
+                    })
+                    .and_then(|numbered| {
+                        self.model_domain_from(sequence, 0..sequence.len(), numbered.inner)
+                    })
+                    .and_then(|domain| {
+                        if domain.confidence < self.min_confidence {
+                            Err(SequenceError::LowConfidence {
+                                confidence: domain.confidence,
+                                threshold: self.min_confidence,
+                            })
+                        } else {
+                            Ok(domain.numbered_as(self.scheme))
+                        }
+                    }),
+            );
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every sequence has a result"))
             .collect()
     }
 
@@ -651,15 +701,8 @@ impl Annotator {
         // model can call, so the model's chain identification complies with the annotator's
         // by construction.
         let numbering = if method.is_nat() {
-            use crate::nat::{NatDevice, NatOptions};
-            // `nat` takes the GPU when there is one; this is the plain-Python path, and a
-            // Polars expression has already turned `nat` into `nat:cpu`.
-            let device = match method {
-                Method::NatCpu => NatDevice::Cpu,
-                Method::NatGpu => NatDevice::Gpu,
-                _ if crate::nat::gpu_status().is_ok() => NatDevice::Gpu,
-                _ => NatDevice::Cpu,
-            };
+            use crate::nat::NatOptions;
+            let device = method.model_device();
             let numbered = crate::nat::align(
                 residues,
                 &NatOptions {
@@ -1966,10 +2009,28 @@ mod nat_device_tests {
         assert_eq!(cpu.method, Method::NatCpu);
         let alignment = annotator("alignment").unwrap().for_polars().unwrap();
         assert_eq!(alignment.method, Method::Alignment);
-        if crate::nat::gpu_status().is_ok() {
-            let gpu = annotator("nat:gpu").unwrap().for_polars().unwrap();
-            assert_eq!(gpu.method, Method::NatGpu);
-        }
+    }
+
+    #[test]
+    fn a_polars_expression_refuses_nat_gpu_whether_or_not_a_gpu_exists() {
+        // Built by hand, so the check does not depend on this machine having a GPU
+        let mut gpu = annotator("nat").unwrap();
+        gpu.method = Method::NatGpu;
+        let error = gpu.for_polars().err().expect("an error");
+        assert_eq!(error.kind(), "device_unavailable");
+        let message = error.to_string();
+        assert!(
+            message.contains("nat:gpu") && message.contains("Polars"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn plain_nat_is_on_the_cpu_and_only_nat_gpu_is_on_the_gpu() {
+        use crate::nat::NatDevice;
+        assert_eq!(Method::Nat.model_device(), NatDevice::Cpu);
+        assert_eq!(Method::NatCpu.model_device(), NatDevice::Cpu);
+        assert_eq!(Method::NatGpu.model_device(), NatDevice::Gpu);
     }
 
     #[test]

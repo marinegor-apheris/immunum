@@ -24,7 +24,7 @@ use crate::anarcii::postprocess;
 use crate::anarcii::tokenizer::encode;
 use crate::anarcii::{Failure, ModelKind, ModelNumbering};
 use crate::nat::weights;
-use crate::nat::weights::max_residues;
+use crate::nat::weights::{max_residues, NatDevice};
 use crate::nat::{
     chain_id, chain_of_id, Chain, NatNumbering, NatOptions, Species, CHAIN_LETTERS, CHAIN_SLOT,
     EOS, INSERTION, LAST_CHAIN_LETTER, OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT,
@@ -284,6 +284,91 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
     input.push(SPECIES_SLOT);
     let logits = model.logits(&input, &device);
     number_from_logits(&src, &logits, options)
+}
+
+/// The most sequences one batch holds: on the CPU the matrix products gain nothing more once
+/// they fill a core's vector units while the padding keeps growing; on the GPU a bigger
+/// batch is cheaper per sequence.
+fn max_batch(on: NatDevice) -> usize {
+    match on {
+        NatDevice::Cpu => 16,
+        NatDevice::Gpu => 256,
+    }
+}
+
+/// [`align`] for many sequences at once: one result per sequence, in order, each the numbering
+/// the sequence gets alone, an error included.
+///
+/// The sequences that fit the model's context run sorted by length, in batches of at most
+/// [`max_batch`], each padded with `<PAD>` to one width (the key padding masked in the encoder)
+/// and run as one forward pass whose logits come back in one read. On the GPU the width rounds
+/// up to a multiple of 8 and the rows to a power of two, so the backend sees few distinct shapes.
+pub(crate) fn align_many(
+    sequences: &[&str],
+    options: &NatOptions,
+) -> Vec<Result<NatNumbering, Failure>> {
+    let maximum = max_residues();
+    let mut results: Vec<Option<Result<NatNumbering, Failure>>> =
+        (0..sequences.len()).map(|_| None).collect();
+    let mut todo: Vec<usize> = Vec::new();
+    for (index, sequence) in sequences.iter().enumerate() {
+        if sequence.len() > maximum {
+            results[index] = Some(Err(Failure {
+                score: 0.0,
+                reason: format!("Sequence is longer than {maximum} residues."),
+            }));
+        } else {
+            todo.push(index);
+        }
+    }
+    if !todo.is_empty() {
+        let on = options.device;
+        let device = weights::device_of(on);
+        let model = weights::model(on);
+        // Stable, so equal lengths keep their order
+        todo.sort_by_key(|&index| sequences[index].len());
+        for chunk in todo.chunks(max_batch(on)) {
+            let sources: Vec<Vec<u16>> = chunk
+                .iter()
+                .map(|&index| encode(sequences[index]))
+                .collect();
+            // Each row: `[<SOS>, residues, <EOS>, chain slot, species slot]`, its slots after
+            // its own `<EOS>`
+            let inputs: Vec<Vec<u16>> = sources
+                .iter()
+                .map(|src| {
+                    let mut input = src.clone();
+                    input.push(CHAIN_SLOT);
+                    input.push(SPECIES_SLOT);
+                    input
+                })
+                .collect();
+            let longest = inputs
+                .iter()
+                .map(Vec::len)
+                .max()
+                .expect("a batch is never empty");
+            let (rows, width) = match on {
+                NatDevice::Cpu => (inputs.len(), longest),
+                NatDevice::Gpu => (
+                    inputs.len().next_power_of_two(),
+                    longest
+                        .next_multiple_of(8)
+                        .min(weights::position_rows().max(longest)),
+                ),
+            };
+            let logits = model.logits_batch(&inputs, rows, width, &device);
+            let stride = width * OUTPUT_VOCAB;
+            for (row, (&index, src)) in chunk.iter().zip(&sources).enumerate() {
+                let own = &logits[row * stride..row * stride + (src.len() + 2) * OUTPUT_VOCAB];
+                results[index] = Some(number_from_logits(src, own, options));
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|result| result.expect("every sequence has a result"))
+        .collect()
 }
 
 /// Everything after the forward pass: the chain and species calls, the Viterbi read-off and

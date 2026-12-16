@@ -815,6 +815,29 @@ class TestNatDevice:
         assert a.numbering == b.numbering
         assert abs(a.confidence - b.confidence) < 1e-3
 
+    def test_number_many_equals_number(self):
+        try:
+            annotator = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="nat")
+        except immunum.Error:
+            pytest.skip("this build has no model methods")
+        sequences = [NAT_HEAVY, NAT_HEAVY[:100], "not a sequence", NAT_HEAVY[5:]]
+        many = annotator.number_many(sequences)
+        for sequence, got in zip(sequences, many):
+            want = annotator.number(sequence)
+            assert got.numbering == want.numbering
+            assert got.error_kind == want.error_kind
+
+    def test_polars_refuses_an_explicit_gpu(self):
+        pl = pytest.importorskip("polars")
+        from immunum import polars as ip
+
+        gpu = self._gpu_annotator()
+        if gpu is None:
+            pytest.skip("no usable GPU here")
+        frame = pl.DataFrame({"sequence": [NAT_HEAVY]})
+        with pytest.raises(Exception, match="Polars"):
+            frame.select(ip.number(pl.col("sequence"), annotator=gpu))
+
     def test_polars_runs_plain_nat_like_the_cpu(self):
         pl = pytest.importorskip("polars")
         from immunum import polars as ip

@@ -74,10 +74,10 @@ impl crate::types::Method {
 }
 
 impl crate::types::Method {
-    /// The device this method's ANARCII model runs on: the GPU for the `:gpu` methods and only
-    /// for them. A GPU is never chosen automatically.
+    /// The device this method's model runs on: the GPU for the `:gpu` methods (`nat:gpu`
+    /// included) and only for them. A GPU is never chosen automatically; plain `nat` is `nat:cpu`.
     pub(crate) fn model_device(self) -> NatDevice {
-        if self.is_gpu_model() {
+        if self.is_gpu_model() || self == crate::types::Method::NatGpu {
             NatDevice::Gpu
         } else {
             NatDevice::Cpu

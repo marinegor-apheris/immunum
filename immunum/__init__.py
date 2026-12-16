@@ -228,13 +228,13 @@ class Annotator:
             ``"anarcii_antibody"`` and ``"burn_antibody"``. The model methods need a build
             with the ``anarcii`` feature and number only their checkpoint's chains:
             antibody (IGH, IGK, IGL), TCR (TRA, TRB, TRG, TRD) or heavy (IGH) for VNAR.
-            The single-pass ``"nat"`` model numbers every chain in one pass and picks where it
-            runs: ``"nat"`` uses the GPU (CUDA, Metal, ROCm or Vulkan, whichever the build has
-            and Burn finds first) from plain Python when one is present and the CPU otherwise,
-            and the CPU inside a Polars expression, where the rows already run on every core.
-            ``"nat:cpu"`` forces the CPU and ``"nat:gpu"`` forces the GPU; the latter raises
-            ``immunum.Error`` with ``kind`` ``"device_unavailable"`` when there is none, before
-            any sequence is numbered.
+            The single-pass ``"nat"`` model numbers every chain in one pass. ``"nat"`` always
+            runs on the CPU (``"nat:cpu"`` is a synonym); the GPU (CUDA, Metal, ROCm or Vulkan,
+            whichever the build has and Burn finds first) is used only by ``"nat:gpu"``, which
+            pays off with `number_many`. It raises ``immunum.Error`` with ``kind``
+            ``"device_unavailable"`` when there is no GPU, before any sequence is numbered, and
+            a Polars expression raises it even when there is one, since its rows already run on
+            every core.
             Add ``:gpu`` to an ``"anarcii_*"`` or ``"burn_*"`` method name
             (``"anarcii_antibody:gpu"``, ``"burn_tcr_speed:gpu"``) to run its model on the GPU
             (CUDA, Metal, ROCm or Vulkan, whichever the build has). The GPU is never chosen
@@ -292,9 +292,9 @@ class Annotator:
         ``error`` and ``error_kind`` set for a sequence that can't be numbered: one bad
         sequence does not raise for the whole list.
 
-        The ``"anarcii_*"`` and ``"burn_*"`` methods decode the sequences together in
+        The ``"anarcii_*"``, ``"burn_*"`` and ``"nat"`` methods decode the sequences together in
         padded batches (sorted by length, at most 16 at a time on the CPU and 256 on the GPU),
-        which is much faster per sequence on a GPU (``"anarcii_antibody:gpu"`` and the like):
+        which is much faster per sequence on a GPU (``"anarcii_antibody:gpu"``, ``"nat:gpu"``):
         a GPU takes about as long for 100 sequences as for one. On the CPU the gain is
         modest. Every other method numbers the sequences one after the other.
 

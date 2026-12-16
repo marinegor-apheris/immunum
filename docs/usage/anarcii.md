@@ -197,6 +197,16 @@ Measured on an Apple GPU (Metal), `anarcii_antibody`, one heavy chain at a time 
 with `number` on the GPU, 9 ms in a list of 16, 5 ms in 64 and 3.5 ms in 256, against 12 ms per sequence for `number` on
 the CPU and 6 ms with `number_many` on the CPU. Timings on a shared machine are noisy.
 
+### The `nat` model
+
+Plain `nat` (and its synonym `nat:cpu`) always runs on the CPU, even in a build with a GPU backend. `"nat:gpu"` is the
+explicit GPU method: the same rules apply (an error when there is no GPU, refused by a Polars expression even when
+there is one). `Annotator.number_many` batches the `nat` model on both devices: the sequences are sorted by length and
+padded with `<PAD>` to one width in batches of up to 16 (CPU) or 256 (GPU, with the width rounded up to a multiple of 8
+and the rows to a power of two), the padded keys are masked in the encoder's self-attention, and each row keeps its two
+slot tokens (chain, species) right after its own `<EOS>`. One forward pass and one read-back of the logits serve a
+whole batch; every row then goes through the same chain and species calls, Viterbi and post-processing it does alone.
+
 ## Speed
 
 On one core of an ARM64 machine (6 cores available to the process for the Polars rows), in an

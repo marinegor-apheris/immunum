@@ -21,7 +21,7 @@ use burn::nn::Linear;
 use burn::tensor::kind::Int;
 use burn::tensor::{Device, Tensor, TensorData};
 
-use crate::anarcii::model::Encoder;
+use crate::anarcii::model::{key_mask, Encoder};
 
 /// The encoder and the head. There is no decoder.
 #[derive(Module, Debug)]
@@ -38,6 +38,54 @@ impl NatModel {
     /// species slots.
     pub(crate) fn forward(&self, src: Tensor<2, Int>) -> Tensor<3> {
         self.fc_out.forward(self.encoder.forward(src))
+    }
+
+    /// [`forward`](Self::forward) over a batch padded with `<PAD>` at the end of each row:
+    /// `mask` (see [`key_mask`]) hides the padded keys from the encoder's self-attention.
+    pub(crate) fn forward_masked(&self, src: Tensor<2, Int>, mask: &Tensor<4>) -> Tensor<3> {
+        self.fc_out
+            .forward(self.encoder.forward_masked(src, Some(mask)))
+    }
+
+    /// The logits of a batch of sequences as host values, `[rows * width * OUTPUT_VOCAB]`
+    /// floats read back in one go: row `r`'s position `p` sits at
+    /// `(r * width + p) * OUTPUT_VOCAB`.
+    ///
+    /// Row `r` is `inputs[r]` (one sequence's ids with its two slots, so the slots sit right
+    /// after that row's own `<EOS>`) followed by `<PAD>` up to `width`. Each token keeps its own
+    /// position index, as padding goes at the end, and the padded keys are masked, so the
+    /// logits of the first `inputs[r].len()` positions are those the sequence gets alone. A
+    /// batch with no padding builds no mask, and runs the very arithmetic of one sequence.
+    /// `rows` may exceed `inputs.len()` (the spare rows repeat the first input) and `width` may
+    /// exceed the longest input; both are for a GPU's benefit, to bound the shapes it sees.
+    pub(crate) fn logits_batch(
+        &self,
+        inputs: &[Vec<u16>],
+        rows: usize,
+        width: usize,
+        device: &Device,
+    ) -> Vec<f32> {
+        let source_of = |row: usize| if row < inputs.len() { row } else { 0 };
+        let mut ids = vec![0i64; rows * width];
+        let mut real = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let input = &inputs[source_of(row)];
+            for (slot, &id) in ids[row * width..].iter_mut().zip(input) {
+                *slot = i64::from(id);
+            }
+            real.push(input.len());
+        }
+        let src = Tensor::<2, Int>::from_ints(TensorData::new(ids, [rows, width]), device);
+        let logits = if real.iter().any(|&length| length < width) {
+            self.forward_masked(src, &key_mask(&real, width, device))
+        } else {
+            self.forward(src)
+        };
+        logits
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("the logits are float32")
     }
 
     /// The logits of one sequence as host values, row-major over the input's positions:

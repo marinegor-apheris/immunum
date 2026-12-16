@@ -29,9 +29,9 @@ with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii_antibody")
   own rules after it; or the `"burn_*"` methods, the same models as plain aligners. Each family has antibody, TCR and
   VNAR variants (`"anarcii_tcr"`, `"burn_vnar"`, …); `"anarcii"` and `"anarcii_legacy"` alias `"anarcii_antibody"` and
   `"burn"` aliases `"burn_antibody"`. See [The ANARCII method](anarcii.md). `"nat"` is the single-pass model: it
-  runs on the GPU from plain Python when the build has a GPU backend (CUDA, Metal, ROCm or Vulkan) and one is present,
-  and on the CPU otherwise and inside Polars expressions; `"nat:cpu"` and `"nat:gpu"` pin the device, and `"nat:gpu"`
-  raises `immunum.Error` (kind `device_unavailable`) up front when there is no GPU.
+  always runs on the CPU (`"nat:cpu"` is a synonym). `"nat:gpu"` runs it on the GPU (CUDA, Metal, ROCm or Vulkan),
+  from the Python `Annotator` only: it raises `immunum.Error` (kind `device_unavailable`) up front when there is no
+  GPU, and a Polars expression raises it even when there is one.
   Add `:gpu` to an `"anarcii_*"` or `"burn_*"` name (`"anarcii_antibody:gpu"`) to run that model on the GPU; see
   [The ANARCII method](anarcii.md#on-the-gpu).
 
@@ -63,8 +63,8 @@ results = annotator.number_many([heavy, kappa, "not a sequence"])
 print([r.chain for r in results])  # ['H', 'K', None]
 ```
 
-With the ANARCII models the sequences are decoded together in padded batches, which is what makes
-[the GPU](anarcii.md#on-the-gpu) worthwhile.
+With the ANARCII models and the `nat` model the sequences are decoded together in padded batches, which is what makes
+the GPU (`"nat:gpu"`, [the ANARCII `:gpu` methods](anarcii.md#on-the-gpu)) worthwhile.
 
 ## Segmentation
 

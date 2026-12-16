@@ -17,12 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GPU (the first backend built: CUDA, Metal, ROCm or Vulkan). It is never chosen automatically, it is an error
   (`device_unavailable`) before any sequence is numbered when there is no GPU, and a Polars expression refuses it
   (rows already run in parallel on the cores). It pays off with `number_many`, not one sequence at a time.
-- The single-pass `nat` method picks its device: `method="nat"` runs on the GPU from plain Python when the build
-  has a GPU backend and one is present (CUDA, Metal, ROCm or Vulkan, whichever Burn finds first, enabled with the
-  `cuda`, `metal`, `rocm` and `vulkan` Cargo features; the Python package is built with `metal`) and on the CPU
-  otherwise and inside Polars expressions; `"nat:cpu"` and `"nat:gpu"` pin it, and `"nat:gpu"` is an error
-  (`device_unavailable`) before any sequence is numbered when there is no usable GPU. The CPU path uses Burn's SIMD
-  kernels.
+- The single-pass `nat` method runs on the CPU, always (`"nat:cpu"` is a synonym); `"nat:gpu"` runs it on the GPU
+  (CUDA, Metal, ROCm or Vulkan, whichever Burn finds first, enabled with the `cuda`, `metal`, `rocm` and `vulkan`
+  Cargo features; the Python package is built with `metal`). The GPU is never chosen automatically; `"nat:gpu"` is an
+  error (`device_unavailable`) before any sequence is numbered when there is no usable GPU, and a Polars expression
+  refuses it even when there is one (its rows already run in parallel on the cores, where a GPU does not help). The
+  CPU path uses Burn's SIMD kernels.
+- `Annotator.number_many` batches the `nat` models too: the sequences are sorted by length and run in padded batches
+  (at most 16 on the CPU, 256 on the GPU), the padding masked in the encoder's self-attention, each row's chain and
+  species slots right after its own `<EOS>`, one forward pass and one read-back of the logits per batch. Each row's
+  numbering equals the one-sequence numbering; a sequence that can't be numbered gets its own error.
 - More numbering methods: ports of ANARCII's models (Oxford Protein Informatics Group), which
   number chains with trained weights instead of alignment. They are off by default and need the
   `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and the `immunum` command it

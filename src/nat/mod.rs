@@ -214,6 +214,15 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
     decode::align(sequence, options)
 }
 
+/// [`align`] for many sequences at once, decoded together in padded batches: one result per
+/// sequence, in order, each what `align` gives for that sequence alone.
+pub(crate) fn align_many(
+    sequences: &[&str],
+    options: &NatOptions,
+) -> Vec<Result<NatNumbering, Failure>> {
+    decode::align_many(sequences, options)
+}
+
 /// The post-processing's account of a sequence the model couldn't number, shared with the
 /// ANARCII backend.
 pub(crate) use crate::anarcii::Failure;
