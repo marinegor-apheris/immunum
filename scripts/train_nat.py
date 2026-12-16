@@ -189,6 +189,8 @@ AUGMENT_EXTRA_FLANK_RATE = 0.3  # chance of extra random residues at each end, o
 AUGMENT_EXTRA_FLANK_MIN = 5
 AUGMENT_EXTRA_FLANK_MAX = 20
 POSITION_128_LABEL = 131  # IMGT 128 (label = position + 3): the first constant-region residue
+NEIGHBOUR_RATE = 0.15  # of the numbered rows: a real second domain (whole or cut) joins the row as flank
+NEIGHBOUR_LINKER_MAX = 15
 MASK_ROW_RATE = 0.1  # of the rows: residues anywhere in the row (flanks included) are replaced by X
 MASK_FRACTION = (0.02, 0.15)  # a masked row's own per-residue chance is drawn from this range
 TAIL_STUB_RATE = 0.6  # of the rows that end at IMGT 127 on a chain that has a 128: chance the real constant region follows
@@ -1244,6 +1246,7 @@ def prepare_epoch(
     extra_flank_rate: float = AUGMENT_EXTRA_FLANK_RATE,
     tail_stub_rate: float = TAIL_STUB_RATE,
     mask_row_rate: float = MASK_ROW_RATE,
+    neighbour_rate: float = NEIGHBOUR_RATE,
 ) -> EpochData:
     """Pad (and, with `rng`, augment) a whole epoch at once.
 
@@ -1271,6 +1274,7 @@ def prepare_epoch(
         parts = np.array([rows[i].segments for i in only], dtype=np.int64)
         flat = np.repeat(np.tile(np.arange(2, 9, dtype=np.uint8), len(only)), parts.ravel())
         segments[only] = pad_rows(flat, lengths[only])
+    lengths_before, lengths_residues = lengths.copy(), residues
     if augment:
         count = len(rows)
         cut5 = np.where(rng.random(count) < AUGMENT_TRUNCATION_RATE, rng.integers(1, AUGMENT_TRUNCATION + 1, count), 0)
@@ -1369,6 +1373,66 @@ def prepare_epoch(
                 first = (before + core)[chosen]
                 labels[chosen, first] = POSITION_128_LABEL
                 segments[chosen, first] = 8
+        if neighbour_rate > 0:
+            # The windowed decoder hands the model windows with two domains, or a whole domain
+            # beside one a window edge cut, and the model must number exactly one of them. Here a
+            # second real domain (another row of the epoch, often cut) joins a row on either side,
+            # labelled SKIP like any flank; the decoder finds the other one from the residues left.
+            width = residues.shape[1]
+            chosen = np.flatnonzero(numbered & (rng.random(count) < neighbour_rate) & ~stub_rows)
+            other = rng.integers(0, count, len(chosen))
+            source_length = lengths_before[other]
+            take = np.maximum(1, (source_length * rng.uniform(0.3, 1.0, len(chosen))).astype(np.int64))
+            linker = rng.integers(0, NEIGHBOUR_LINKER_MAX + 1, len(chosen))
+            room = width - lengths[chosen]
+            after_side = rng.random(len(chosen)) < 0.5
+            take = np.minimum(take, np.maximum(room - linker, 0))
+            extra = np.where(take > 0, linker + take, 0)
+            cut_link = linker
+            columns = np.arange(width)[None, :]
+            for side in (True, False):
+                pick = np.flatnonzero((after_side == side) & (take > 0))
+                rows_ = chosen[pick]
+                if not len(rows_):
+                    continue
+                n = extra[pick][:, None]
+                l = cut_link[pick][:, None]
+                # the neighbour part: `l` linker residues, then `take` residues of the other row, from its
+                # start (before side keeps the end of a cut domain) or its end
+                src = other[pick][:, None]
+                src_len = source_length[pick][:, None]
+                tk = take[pick][:, None]
+                if side:
+                    local = columns - lengths[rows_][:, None]  # 0 at the first appended column
+                    inside = (local >= 0) & (local < n)
+                    from_other = local - l
+                    start = 0
+                    index = np.clip(start + from_other, 0, width - 1)
+                else:
+                    # prepend: the neighbour part first, then the row shifted right by n
+                    local = columns
+                    inside = local < n
+                    from_other = local - l
+                    index = np.clip(src_len - tk + from_other, 0, width - 1)
+                neighbour = np.where(
+                    (from_other >= 0) & inside,
+                    lengths_residues[src[:, 0][:, None], index],
+                    FLANK_IDS[rng.integers(0, len(FLANK_IDS), (len(rows_), width))],
+                )
+                if side:
+                    block = residues[rows_]
+                    block = np.where(inside, neighbour, block)
+                    residues[rows_] = block
+                    labels[rows_] = np.where(inside, SKIP, labels[rows_])
+                    segments[rows_] = np.where(inside, SEGMENT_POSTFIX, segments[rows_])
+                else:
+                    shifted = np.clip(columns - n, 0, width - 1)
+                    shift_valid = columns >= n
+                    for array, fill in ((residues, None), (labels, SKIP), (segments, SEGMENT_PREFIX)):
+                        moved = np.take_along_axis(array[rows_], shifted, axis=1)
+                        head = neighbour if array is residues else np.full_like(moved, fill)
+                        array[rows_] = np.where(inside, head, np.where(shift_valid, moved, PAD if array is residues else 0))
+                lengths[rows_] = lengths[rows_] + extra[pick]
         if mask_row_rate > 0:
             # As in masked-language-model training: a tenth of the rows have residues replaced
             # by X, uniformly over the whole row, flanks included. The labels stay the teacher's,
@@ -2276,7 +2340,7 @@ def train_model(
         # batches are slices of it, assembled on the device.
         data = prepare_epoch(
             training, rng, not args.no_augment, args.max_flank, args.truncation_3p_rate, args.extra_flank_rate,
-            args.tail_stub_rate, args.mask_row_rate,
+            args.tail_stub_rate, args.mask_row_rate, args.neighbour_rate,
         )
         order = batch_order(data.lengths, args.batch_size, rng, args.length_buckets)
         losses: list[float] = []
@@ -2512,6 +2576,15 @@ def parse_args() -> argparse.Namespace:
         default=3.0,
         help="loss weight of the framework anchors (IMGT 23, 41, 89, 104, 118, 119, 121, 128); "
         "with --insertion-weight below 1, an insertion like 111A counts for less than a cysteine",
+    )
+    parser.add_argument(
+        "--neighbour-rate",
+        type=float,
+        default=NEIGHBOUR_RATE,
+        help=f"share of the numbered rows that get a real second domain (another row of the epoch, "
+        f"30-100%% of it, behind a short linker) as flank, labelled SKIP, on a random side "
+        f"(default {NEIGHBOUR_RATE}; 0 disables). The windowed decoder's windows hold two domains "
+        "or a cut fragment beside a whole one, and the model must number exactly one",
     )
     parser.add_argument(
         "--mask-row-rate",
