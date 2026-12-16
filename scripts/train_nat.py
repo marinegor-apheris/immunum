@@ -1058,10 +1058,12 @@ class SegmentCorpus:
     def __init__(self, path: Path):
         self.path = path
         self.file = pq.ParquetFile(path)
-        by_group: dict[tuple[str, str], list[int]] = {}
+        # A v2 file also has a `profile` (cow_ultralong, vhh): a special population of its species|chain, a group of its own
+        profiled = "profile" in self.file.schema_arrow.names
+        by_group: dict[tuple[str, str, str], list[int]] = {}
         for index in range(self.file.num_row_groups):
-            names = self.file.read_row_group(index, columns=["species", "chain"]).slice(0, 1).to_pylist()[0]
-            by_group.setdefault((names["species"], names["chain"]), []).append(index)
+            names = self.file.read_row_group(index, columns=["species", "chain"] + (["profile"] if profiled else [])).slice(0, 1).to_pylist()[0]
+            by_group.setdefault((names["species"], names["chain"], names.get("profile") or "none"), []).append(index)
         self.groups = {key: value for key, value in by_group.items() if key[1] in GENAIRR_CHAINS}
         print(f"segment corpus: {self.file.metadata.num_rows} rows, {len(self.groups)} species|chain groups")
 
@@ -1102,14 +1104,14 @@ class SegmentCorpus:
         """`total` rows, the same number from each species|chain group (training row groups)."""
         each = math.ceil(total / len(self.groups))
         rows: list[Row] = []
-        for (species, chain), indices in sorted(self.groups.items()):
+        for (species, chain, _), indices in sorted(self.groups.items()):
             rows += self.read(int(rng.choice(indices[:-1])), species, chain, each, rng)
         print(f"{label}: {len(rows)} segment rows, {each} from each of {len(self.groups)} species|chain groups")
         return rows
 
     def validation(self, per_group: int, rng: np.random.Generator) -> list[Row]:
         rows: list[Row] = []
-        for (species, chain), indices in sorted(self.groups.items()):
+        for (species, chain, _), indices in sorted(self.groups.items()):
             rows += self.read(indices[-1], species, chain, per_group, rng)
         return rows
 
@@ -2771,17 +2773,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segment-share", type=float, default=0.5,
                         help="share of an epoch's --epoch-rows drawn from --segment-parquet (default 0.5: half "
                         "numbered, half segment-only)")
-    parser.add_argument("--segment-parquet-v2", type=Path, default=None,
-                        help="a second segment-only dataset (data/genairr_dataset.py --profile ... --tail-rate: bovine "
-                        "ultralong, VHH, TRG, with the start of a constant region after the domain), drawn "
-                        "--v2-share of the segment rows")
-    parser.add_argument("--v2-share", type=float, default=0.15,
-                        help="share of the segment rows drawn from --segment-parquet-v2 (default 0.15)")
-    parser.add_argument("--extra-teacher-parquet", type=Path, default=None,
-                        help="a small teacher-numbered parquet of real sequences (scripts/teacher_numbering.py output, "
-                        "e.g. data/build_real_v2.py's bovine ultralong chains) added to every epoch")
-    parser.add_argument("--extra-repeat", type=int, default=20,
-                        help="times --extra-teacher-parquet's rows enter every epoch (each augmented afresh; default 20)")
     parser.add_argument("--segment-weight", type=float, default=1.0,
                         help="weight of the set-valued segment loss, computed on every row (0 switches it off)")
     parser.add_argument("--compile-crf", action=argparse.BooleanOptionalAction, default=True,
@@ -2896,35 +2887,14 @@ def main() -> None:
             segment_validation = segment_corpus.validation(args.segment_validation, np.random.default_rng([args.seed, 5]))
             print(f"segment validation: {len(segment_validation)} rows")
         segment_rows = round(args.epoch_rows * args.segment_share) if segment_corpus is not None else 0
-        v2_corpus = None
-        if args.segment_parquet_v2 is not None:
-            v2_corpus = SegmentCorpus(args.segment_parquet_v2)
-            v2_rows = round(segment_rows * args.v2_share)
-            segment_rows -= v2_rows
-            if segment_corpus is None:
-                fail("--segment-parquet-v2 needs --segment-parquet")
-            segment_validation += v2_corpus.validation(args.segment_validation, np.random.default_rng([args.seed, 7]))
-            print(f"segment validation with v2: {len(segment_validation)} rows")
-        extra_rows: list[Row] = []
-        if args.extra_teacher_parquet is not None:
-            frame = pl.read_parquet(args.extra_teacher_parquet).filter(pl.col("ok") & pl.col("label_chain_match"))
-            for sequence, chain, species, positions, start, end in frame.select(
-                "sequence", "chain", "species", "positions", "query_start", "query_end"
-            ).iter_rows():
-                labels = teacher_row_labels(sequence, positions, start, end)
-                if labels is not None:
-                    extra_rows.append(Row(NON_RESIDUE.sub("X", sequence.upper()), chain, TEACHER_SPECIES.get(species, species), labels))
-            print(f"extra teacher rows: {len(extra_rows)} x{args.extra_repeat} per epoch")
 
         def resample(epoch: int) -> list[Row]:
             if segment_corpus is not None:
                 seed = epoch + args.epoch_offset
                 numbered = balanced_rows(corpus, training_pools, args.epoch_rows - segment_rows, args.min_per_group,
                                          np.random.default_rng([args.seed, 2, seed]), f"epoch {epoch}")
-                drawn = segment_corpus.draw(segment_rows, np.random.default_rng([args.seed, 4, seed]), f"epoch {epoch}")
-                if v2_corpus is not None:
-                    drawn += v2_corpus.draw(v2_rows, np.random.default_rng([args.seed, 6, seed]), f"epoch {epoch} v2")
-                return numbered + drawn + extra_rows * args.extra_repeat
+                return numbered + segment_corpus.draw(segment_rows, np.random.default_rng([args.seed, 4, seed]),
+                                                      f"epoch {epoch}")
             if args.focus_chains:
                 return focused_rows(corpus, training_pools, args.focus_chains.split(","), args.epoch_rows,
                                     args.focus_share, np.random.default_rng([args.seed, 3, epoch + args.epoch_offset]),
