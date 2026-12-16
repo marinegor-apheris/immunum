@@ -280,7 +280,9 @@ class Row(NamedTuple):
     # The row's loss weight, 1 unless --teacher-parquet balances the groups.
     weight: float = 1.0
     # A segment-only row (no numbering): the residue counts of FR1, CDR1, FR2, CDR2, FR3,
-    # CDR3 and FR4, in order. Its `labels` are None and only the segment loss sees it.
+    # CDR3 and FR4, then the residues after the domain (a constant-region start: its first residue
+    # is FR4's IMGT 128 on the chains that have one), in order. Its `labels` are None and only
+    # the segment loss sees it.
     segments: tuple[int, ...] | None = None
 
 
@@ -1041,6 +1043,7 @@ def balanced_rows(corpus: TeacherCorpus, pools, total: int, floor: int, rng: np.
 GENAIRR_SEGMENT_COLUMNS = ["fwr1_aa", "cdr1_aa", "fwr2_aa", "cdr2_aa", "fwr3_aa", "cdr3_aa", "fwr4_aa"]
 GENAIRR_CHAINS = {"IGH": "igh", "IGK": "igk", "IGL": "igl", "TRA": "tca", "TRB": "tcb", "TRG": "tcg", "TRD": "tcd"}
 GENAIRR_SPECIES = {"alpaca": "camel", "dromedary": "camel", "mouse_c57bl6j": "mouse"}
+HAS_POSITION_128 = {"igh", "tca", "tcg"}  # the chains whose IMGT 128 is the first residue after the J segment
 
 
 class SegmentCorpus:
@@ -1064,23 +1067,36 @@ class SegmentCorpus:
 
     def read(self, row_group: int, species: str, chain: str, count: int, rng: np.random.Generator) -> list[Row]:
         """Up to `count` rows of one row group, drawn at random without replacement."""
+        # `tail_aa` (data/genairr_dataset.py --tail-rate): the start of the constant region after the domain
+        has_tail = "tail_aa" in self.file.schema_arrow.names
         frame = pl.from_arrow(
-            self.file.read_row_group(row_group, columns=GENAIRR_SEGMENT_COLUMNS + ["productive", "stop_codon"])
+            self.file.read_row_group(
+                row_group, columns=GENAIRR_SEGMENT_COLUMNS + ["productive", "stop_codon"] + (["tail_aa"] if has_tail else [])
+            )
         )
+        if not has_tail:
+            frame = frame.with_columns(pl.lit("").alias("tail_aa"))
+        frame = frame.with_columns(pl.col("tail_aa").fill_null(""))
         frame = frame.filter(pl.col("productive") & ~pl.col("stop_codon"))
-        lengths = sum(frame[column].str.len_bytes() for column in GENAIRR_SEGMENT_COLUMNS)
+        lengths = sum(frame[column].str.len_bytes() for column in GENAIRR_SEGMENT_COLUMNS) + frame["tail_aa"].str.len_bytes()
         frame = frame.filter(lengths <= MAX_RESIDUES)
         frame = frame.filter(pl.all_horizontal(pl.col(c).str.len_bytes() > 0 for c in GENAIRR_SEGMENT_COLUMNS))
         if frame.height > count:
             frame = frame[rng.choice(frame.height, size=count, replace=False)]
-        names = pl.concat_str(GENAIRR_SEGMENT_COLUMNS)
+        names = pl.concat_str(GENAIRR_SEGMENT_COLUMNS + ["tail_aa"])
         sequences = frame.select(names.alias("sequence"))["sequence"].to_list()
-        counts = frame.select([pl.col(c).str.len_bytes() for c in GENAIRR_SEGMENT_COLUMNS]).rows()
+        counts = frame.select([pl.col(c).str.len_bytes() for c in GENAIRR_SEGMENT_COLUMNS + ["tail_aa"]]).rows()
         species = GENAIRR_SPECIES.get(species, species)
-        return [
-            Row(NON_RESIDUE.sub("X", sequence.upper()), GENAIRR_CHAINS[chain], species, None, 1.0, tuple(parts))
-            for sequence, parts in zip(sequences, counts)
-        ]
+        chain_name = GENAIRR_CHAINS[chain]
+        rows = []
+        for sequence, parts in zip(sequences, counts):
+            *regions, tail = parts
+            if tail and chain_name in HAS_POSITION_128:
+                # the tail's first residue is IMGT 128, which belongs to FR4; the rest is postfix
+                regions[-1] += 1
+                tail -= 1
+            rows.append(Row(NON_RESIDUE.sub("X", sequence.upper()), chain_name, species, None, 1.0, (*regions, tail)))
+        return rows
 
     def draw(self, total: int, rng: np.random.Generator, label: str) -> list[Row]:
         """`total` rows, the same number from each species|chain group (training row groups)."""
@@ -1272,7 +1288,7 @@ def prepare_epoch(
     if not numbered.all():
         only = np.flatnonzero(~numbered)
         parts = np.array([rows[i].segments for i in only], dtype=np.int64)
-        flat = np.repeat(np.tile(np.arange(2, 9, dtype=np.uint8), len(only)), parts.ravel())
+        flat = np.repeat(np.tile(np.arange(2, 2 + parts.shape[1], dtype=np.uint8), len(only)), parts.ravel())
         segments[only] = pad_rows(flat, lengths[only])
     lengths_before, lengths_residues = lengths.copy(), residues
     if augment:
@@ -2755,6 +2771,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segment-share", type=float, default=0.5,
                         help="share of an epoch's --epoch-rows drawn from --segment-parquet (default 0.5: half "
                         "numbered, half segment-only)")
+    parser.add_argument("--segment-parquet-v2", type=Path, default=None,
+                        help="a second segment-only dataset (data/genairr_dataset.py --profile ... --tail-rate: bovine "
+                        "ultralong, VHH, TRG, with the start of a constant region after the domain), drawn "
+                        "--v2-share of the segment rows")
+    parser.add_argument("--v2-share", type=float, default=0.15,
+                        help="share of the segment rows drawn from --segment-parquet-v2 (default 0.15)")
+    parser.add_argument("--extra-teacher-parquet", type=Path, default=None,
+                        help="a small teacher-numbered parquet of real sequences (scripts/teacher_numbering.py output, "
+                        "e.g. data/build_real_v2.py's bovine ultralong chains) added to every epoch")
+    parser.add_argument("--extra-repeat", type=int, default=20,
+                        help="times --extra-teacher-parquet's rows enter every epoch (each augmented afresh; default 20)")
     parser.add_argument("--segment-weight", type=float, default=1.0,
                         help="weight of the set-valued segment loss, computed on every row (0 switches it off)")
     parser.add_argument("--compile-crf", action=argparse.BooleanOptionalAction, default=True,
@@ -2869,14 +2896,35 @@ def main() -> None:
             segment_validation = segment_corpus.validation(args.segment_validation, np.random.default_rng([args.seed, 5]))
             print(f"segment validation: {len(segment_validation)} rows")
         segment_rows = round(args.epoch_rows * args.segment_share) if segment_corpus is not None else 0
+        v2_corpus = None
+        if args.segment_parquet_v2 is not None:
+            v2_corpus = SegmentCorpus(args.segment_parquet_v2)
+            v2_rows = round(segment_rows * args.v2_share)
+            segment_rows -= v2_rows
+            if segment_corpus is None:
+                fail("--segment-parquet-v2 needs --segment-parquet")
+            segment_validation += v2_corpus.validation(args.segment_validation, np.random.default_rng([args.seed, 7]))
+            print(f"segment validation with v2: {len(segment_validation)} rows")
+        extra_rows: list[Row] = []
+        if args.extra_teacher_parquet is not None:
+            frame = pl.read_parquet(args.extra_teacher_parquet).filter(pl.col("ok") & pl.col("label_chain_match"))
+            for sequence, chain, species, positions, start, end in frame.select(
+                "sequence", "chain", "species", "positions", "query_start", "query_end"
+            ).iter_rows():
+                labels = teacher_row_labels(sequence, positions, start, end)
+                if labels is not None:
+                    extra_rows.append(Row(NON_RESIDUE.sub("X", sequence.upper()), chain, TEACHER_SPECIES.get(species, species), labels))
+            print(f"extra teacher rows: {len(extra_rows)} x{args.extra_repeat} per epoch")
 
         def resample(epoch: int) -> list[Row]:
             if segment_corpus is not None:
                 seed = epoch + args.epoch_offset
                 numbered = balanced_rows(corpus, training_pools, args.epoch_rows - segment_rows, args.min_per_group,
                                          np.random.default_rng([args.seed, 2, seed]), f"epoch {epoch}")
-                return numbered + segment_corpus.draw(segment_rows, np.random.default_rng([args.seed, 4, seed]),
-                                                      f"epoch {epoch}")
+                drawn = segment_corpus.draw(segment_rows, np.random.default_rng([args.seed, 4, seed]), f"epoch {epoch}")
+                if v2_corpus is not None:
+                    drawn += v2_corpus.draw(v2_rows, np.random.default_rng([args.seed, 6, seed]), f"epoch {epoch} v2")
+                return numbered + drawn + extra_rows * args.extra_repeat
             if args.focus_chains:
                 return focused_rows(corpus, training_pools, args.focus_chains.split(","), args.epoch_rows,
                                     args.focus_share, np.random.default_rng([args.seed, 3, epoch + args.epoch_offset]),
