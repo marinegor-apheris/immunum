@@ -90,11 +90,7 @@ impl Score {
         } else {
             0.0
         };
-        println!(
-            "--- {name}: {sequences} sequences, {failed} returned an error",
-            sequences = self.sequences,
-            failed = self.failed
-        );
+        println!("--- {name}: {sequences} sequences, {failed} returned an error", sequences = self.sequences, failed = self.failed);
         println!(
             "    position agreement {position_agreement:.4} ({matched}/{teacher} teacher main positions; {extra} extra student positions)",
             matched = self.matched,
@@ -128,11 +124,7 @@ impl Score {
 // the first and last numbered residue index in the sequence.
 fn score_row(annotator: &Annotator, row: &Row, score: &mut Score) {
     score.sequences += 1;
-    score.teacher_insertions += row
-        .labels
-        .iter()
-        .filter(|label| **label == INSERTION)
-        .count();
+    score.teacher_insertions += row.labels.iter().filter(|label| **label == INSERTION).count();
     let mut teacher: HashMap<u8, char> = HashMap::new();
     let mut span: Option<(usize, usize)> = None;
     for (index, (character, label)) in row.sequence.chars().zip(row.labels.iter()).enumerate() {
@@ -199,9 +191,7 @@ fn read_rows(path: &str) -> Vec<Row> {
 }
 
 fn main() {
-    let path = env::args()
-        .nth(1)
-        .expect("usage: nat_agreement <labels.jsonl>");
+    let path = env::args().nth(1).expect("usage: nat_agreement <labels.jsonl>");
     let rows = read_rows(&path);
     println!(
         "scoring {} validation rows from {path} through the shipping NAT path (IMGT, min-confidence 0.0)",
@@ -209,31 +199,22 @@ fn main() {
     );
 
     let mut infill = Score::default();
-    let infill_annotators: HashMap<String, Annotator> =
-        ["igh", "igk", "igl", "tca", "tcb", "tcg", "tcd", "vnar"]
-            .into_iter()
-            .map(|name| {
-                (
-                    name.to_string(),
-                    Annotator::with_method(
-                        &[corpus_chain(name)],
-                        Scheme::IMGT,
-                        Some(0.0),
-                        Method::Nat,
-                    )
+    let infill_annotators: HashMap<String, Annotator> = ["igh", "igk", "igl", "tca", "tcb", "tcg", "tcd", "vnar"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Annotator::with_method(&[corpus_chain(name)], Scheme::IMGT, Some(0.0), Method::Nat)
                     .expect("an annotator"),
-                )
-            })
-            .collect();
+            )
+        })
+        .collect();
     let start = Instant::now();
     for row in &rows {
         let annotator = infill_annotators.get(&row.chain).expect("known chain");
         score_row(annotator, row, &mut infill);
     }
-    println!(
-        "infill mode: {} seq/s",
-        rows.len() as f64 / start.elapsed().as_secs_f64()
-    );
+    println!("infill mode: {} seq/s", rows.len() as f64 / start.elapsed().as_secs_f64());
     infill.report("infill (annotator told the corpus chain)");
 
     let mut accept_all = Score::default();
@@ -243,9 +224,6 @@ fn main() {
     for row in &rows {
         score_row(&annotator, row, &mut accept_all);
     }
-    println!(
-        "accept-all mode: {} seq/s",
-        rows.len() as f64 / start.elapsed().as_secs_f64()
-    );
+    println!("accept-all mode: {} seq/s", rows.len() as f64 / start.elapsed().as_secs_f64());
     accept_all.report("accept-all (the model also calls the chain)");
 }
