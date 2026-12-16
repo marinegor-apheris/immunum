@@ -189,7 +189,9 @@ AUGMENT_EXTRA_FLANK_RATE = 0.3  # chance of extra random residues at each end, o
 AUGMENT_EXTRA_FLANK_MIN = 5
 AUGMENT_EXTRA_FLANK_MAX = 20
 POSITION_128_LABEL = 131  # IMGT 128 (label = position + 3): the first constant-region residue
-NEIGHBOUR_RATE = 0.15  # of the numbered rows: a real second domain (whole or cut) joins the row as flank
+NEIGHBOUR_CHAIN_RATE = 0.6
+NEIGHBOUR_ROUNDS = 4
+NEIGHBOUR_RATE = 0.3  # of the numbered rows: a real second domain (whole or cut) joins the row as flank
 NEIGHBOUR_LINKER_MAX = 15
 MASK_ROW_RATE = 0.1  # of the rows: residues anywhere in the row (flanks included) are replaced by X
 MASK_FRACTION = (0.02, 0.15)  # a masked row's own per-residue chance is drawn from this range
@@ -222,7 +224,7 @@ def fail(message: str) -> None:
 # Every residue falls in one segment: 1 prefix, 2..=8 the IMGT regions FR1, CDR1, FR2, CDR2,
 # FR3, CDR3, FR4, 9 postfix; 0 is "no claim" (padding, and a SKIP in the middle of the numbering).
 # The segment loss asks only that the residue's label is one of its segment's: SKIP for the
-# flanks, an IMGT position of the region (or the insertion token) inside the domain.
+# flanks, an IMGT position of the region inside the domain (or the insertion token, in a CDR).
 
 SEGMENT_PREFIX, SEGMENT_POSTFIX = 1, 9
 SEGMENT_NAMES = ("none", "prefix", "FR1", "CDR1", "FR2", "CDR2", "FR3", "CDR3", "FR4", "postfix")
@@ -245,7 +247,9 @@ def segment_allowed_labels() -> np.ndarray:
     allowed[SEGMENT_PREFIX, SKIP] = allowed[SEGMENT_POSTFIX, SKIP] = True
     for position in range(1, 129):
         allowed[region_of_position(position), position + 3] = True
-    allowed[2:9, INSERTION] = True
+    # The insertion token is a CDR's alone (IMGT puts its insertion sites at 32, 60 and 111-112): allowed in a
+    # framework, a run of insertions would satisfy the loss wherever the model has no numbering to give.
+    allowed[[3, 5, 7], INSERTION] = True
     return allowed
 
 
@@ -1020,19 +1024,40 @@ def focused_rows(
     return rows
 
 
-def balanced_rows(corpus: TeacherCorpus, pools, total: int, floor: int, rng: np.random.Generator, label: str) -> list[Row]:
+def balanced_rows(
+    corpus: TeacherCorpus, pools, total: int, floor: int, rng: np.random.Generator, label: str,
+    boost: dict[str, float] | None = None,
+) -> list[Row]:
     """An epoch of labeled rows whose loss weights are the inverse of their group's
     count in the epoch, normalised so that the weights sum to 1 over the epoch: every
     group carries the same total weight, whatever its size, so a group with a tenth of
     another's rows weighs ten times as much per row. `Row.weight` is that weight times
-    the number of rows, a mean of 1."""
+    the number of rows, a mean of 1.
+
+    `boost` ({"chain|species": factor}) upsamples the groups a benchmark found weak: such a
+    group gets `factor` times its rows, drawn again with replacement when its pool is too
+    small (each copy is augmented on its own), and `factor` shares of the loss weight."""
     wanted, groups = draw_epoch(pools, total, floor, rng)
+    shares: dict[int, float] = {}
+    if boost:
+        index = {name: g for g, name in enumerate(corpus.group_names)}
+        for name, factor in boost.items():
+            if name not in index:
+                fail(f"--boost names {name!r}, which is not one of {sorted(index)}")
+            shares[index[name]] = factor
+            group = index[name]
+            have = int((groups == group).sum())
+            more = int(round(have * (factor - 1)))
+            if more > 0:
+                wanted = np.concatenate([wanted, rng.choice(pools[group], size=more, replace=True)])
+                groups = np.concatenate([groups, np.full(more, group)])
     counts = Counter(groups.tolist())
     print(f"{label}: {len(wanted)} rows, per group: "
           + ", ".join(f"{corpus.group_names[g]} {n}" for g, n in sorted(counts.items())))
     rows, row_groups = corpus.read(wanted)
     kept = Counter(row_groups)
-    weights = {g: 1.0 / (len(kept) * n) for g, n in kept.items()}
+    share = {g: shares.get(g, 1.0) for g in kept}
+    weights = {g: share[g] / (sum(share.values()) * n) for g, n in kept.items()}
     assert abs(sum(weights[g] * n for g, n in kept.items()) - 1.0) < 1e-9
     ratio = max(weights.values()) / min(weights.values())
     print(f"{label}: weights sum to 1 over the epoch, one share per group; heaviest row {ratio:.0f}x the lightest")
@@ -1043,6 +1068,7 @@ def balanced_rows(corpus: TeacherCorpus, pools, total: int, floor: int, rng: np.
 GENAIRR_SEGMENT_COLUMNS = ["fwr1_aa", "cdr1_aa", "fwr2_aa", "cdr2_aa", "fwr3_aa", "cdr3_aa", "fwr4_aa"]
 GENAIRR_CHAINS = {"IGH": "igh", "IGK": "igk", "IGL": "igl", "TRA": "tca", "TRB": "tcb", "TRG": "tcg", "TRD": "tcd"}
 GENAIRR_SPECIES = {"alpaca": "camel", "dromedary": "camel", "mouse_c57bl6j": "mouse"}
+FR4_POSITIONS = 11  # IMGT 118-128
 HAS_POSITION_128 = {"igh", "tca", "tcg"}  # the chains whose IMGT 128 is the first residue after the J segment
 
 
@@ -1093,8 +1119,10 @@ class SegmentCorpus:
         rows = []
         for sequence, parts in zip(sequences, counts):
             *regions, tail = parts
-            if tail and chain_name in HAS_POSITION_128:
-                # the tail's first residue is IMGT 128, which belongs to FR4; the rest is postfix
+            if tail and chain_name in HAS_POSITION_128 and regions[-1] < FR4_POSITIONS:
+                # the tail's first residue is IMGT 128, which belongs to FR4; the rest is postfix. A J segment
+                # that already fills IMGT 118-128 (11 residues, as in some camelid alleles) leaves the tail
+                # past the numbering: it is all postfix.
                 regions[-1] += 1
                 tail -= 1
             rows.append(Row(NON_RESIDUE.sub("X", sequence.upper()), chain_name, species, None, 1.0, (*regions, tail)))
@@ -1265,6 +1293,7 @@ def prepare_epoch(
     tail_stub_rate: float = TAIL_STUB_RATE,
     mask_row_rate: float = MASK_ROW_RATE,
     neighbour_rate: float = NEIGHBOUR_RATE,
+    neighbour_chain_rate: float = NEIGHBOUR_CHAIN_RATE,
 ) -> EpochData:
     """Pad (and, with `rng`, augment) a whole epoch at once.
 
@@ -1397,60 +1426,69 @@ def prepare_epoch(
             # second real domain (another row of the epoch, often cut) joins a row on either side,
             # labelled SKIP like any flank; the decoder finds the other one from the residues left.
             width = residues.shape[1]
-            chosen = np.flatnonzero(numbered & (rng.random(count) < neighbour_rate) & ~stub_rows)
-            other = rng.integers(0, count, len(chosen))
-            source_length = lengths_before[other]
-            take = np.maximum(1, (source_length * rng.uniform(0.3, 1.0, len(chosen))).astype(np.int64))
-            linker = rng.integers(0, NEIGHBOUR_LINKER_MAX + 1, len(chosen))
-            room = width - lengths[chosen]
-            after_side = rng.random(len(chosen)) < 0.5
-            take = np.minimum(take, np.maximum(room - linker, 0))
-            extra = np.where(take > 0, linker + take, 0)
-            cut_link = linker
-            columns = np.arange(width)[None, :]
-            for side in (True, False):
-                pick = np.flatnonzero((after_side == side) & (take > 0))
-                rows_ = chosen[pick]
-                if not len(rows_):
-                    continue
-                n = extra[pick][:, None]
-                l = cut_link[pick][:, None]
-                # the neighbour part: `l` linker residues, then `take` residues of the other row, from its
-                # start (before side keeps the end of a cut domain) or its end
-                src = other[pick][:, None]
-                src_len = source_length[pick][:, None]
-                tk = take[pick][:, None]
-                if side:
-                    local = columns - lengths[rows_][:, None]  # 0 at the first appended column
-                    inside = (local >= 0) & (local < n)
-                    from_other = local - l
-                    start = 0
-                    index = np.clip(start + from_other, 0, width - 1)
+            previous = None
+            for round_ in range(NEIGHBOUR_ROUNDS):
+                # a second round only extends the rows the first one gave a neighbour: long inputs, up to the context
+                if round_ == 0:
+                    chosen = np.flatnonzero(numbered & (rng.random(count) < neighbour_rate))
                 else:
-                    # prepend: the neighbour part first, then the row shifted right by n
-                    local = columns
-                    inside = local < n
-                    from_other = local - l
-                    index = np.clip(src_len - tk + from_other, 0, width - 1)
-                neighbour = np.where(
-                    (from_other >= 0) & inside,
-                    lengths_residues[src[:, 0][:, None], index],
-                    FLANK_IDS[rng.integers(0, len(FLANK_IDS), (len(rows_), width))],
-                )
-                if side:
-                    block = residues[rows_]
-                    block = np.where(inside, neighbour, block)
-                    residues[rows_] = block
-                    labels[rows_] = np.where(inside, SKIP, labels[rows_])
-                    segments[rows_] = np.where(inside, SEGMENT_POSTFIX, segments[rows_])
-                else:
-                    shifted = np.clip(columns - n, 0, width - 1)
-                    shift_valid = columns >= n
-                    for array, fill in ((residues, None), (labels, SKIP), (segments, SEGMENT_PREFIX)):
-                        moved = np.take_along_axis(array[rows_], shifted, axis=1)
-                        head = neighbour if array is residues else np.full_like(moved, fill)
-                        array[rows_] = np.where(inside, head, np.where(shift_valid, moved, PAD if array is residues else 0))
-                lengths[rows_] = lengths[rows_] + extra[pick]
+                    chosen = previous[rng.random(len(previous)) < neighbour_chain_rate]
+                if not len(chosen):
+                    break
+                other = rng.integers(0, count, len(chosen))
+                source_length = lengths_before[other]
+                take = np.maximum(1, (source_length * rng.uniform(0.3, 1.0, len(chosen))).astype(np.int64))
+                linker = rng.integers(0, NEIGHBOUR_LINKER_MAX + 1, len(chosen))
+                room = width - lengths[chosen]
+                after_side = rng.random(len(chosen)) < 0.5
+                take = np.minimum(take, np.maximum(room - linker, 0))
+                extra = np.where(take > 0, linker + take, 0)
+                cut_link = linker
+                columns = np.arange(width)[None, :]
+                for side in (True, False):
+                    pick = np.flatnonzero((after_side == side) & (take > 0))
+                    rows_ = chosen[pick]
+                    if not len(rows_):
+                        continue
+                    n = extra[pick][:, None]
+                    l = cut_link[pick][:, None]
+                    # the neighbour part: `l` linker residues, then `take` residues of the other row, from its
+                    # start (before side keeps the end of a cut domain) or its end
+                    src = other[pick][:, None]
+                    src_len = source_length[pick][:, None]
+                    tk = take[pick][:, None]
+                    if side:
+                        local = columns - lengths[rows_][:, None]  # 0 at the first appended column
+                        inside = (local >= 0) & (local < n)
+                        from_other = local - l
+                        start = 0
+                        index = np.clip(start + from_other, 0, width - 1)
+                    else:
+                        # prepend: the neighbour part first, then the row shifted right by n
+                        local = columns
+                        inside = local < n
+                        from_other = local - l
+                        index = np.clip(src_len - tk + from_other, 0, width - 1)
+                    neighbour = np.where(
+                        (from_other >= 0) & inside,
+                        lengths_residues[src[:, 0][:, None], index],
+                        FLANK_IDS[rng.integers(0, len(FLANK_IDS), (len(rows_), width))],
+                    )
+                    if side:
+                        block = residues[rows_]
+                        block = np.where(inside, neighbour, block)
+                        residues[rows_] = block
+                        labels[rows_] = np.where(inside, SKIP, labels[rows_])
+                        segments[rows_] = np.where(inside, SEGMENT_POSTFIX, segments[rows_])
+                    else:
+                        shifted = np.clip(columns - n, 0, width - 1)
+                        shift_valid = columns >= n
+                        for array, fill in ((residues, None), (labels, SKIP), (segments, SEGMENT_PREFIX)):
+                            moved = np.take_along_axis(array[rows_], shifted, axis=1)
+                            head = neighbour if array is residues else np.full_like(moved, fill)
+                            array[rows_] = np.where(inside, head, np.where(shift_valid, moved, PAD if array is residues else 0))
+                    lengths[rows_] = lengths[rows_] + extra[pick]
+                previous = chosen[take > 0]
         if mask_row_rate > 0:
             # As in masked-language-model training: a tenth of the rows have residues replaced
             # by X, uniformly over the whole row, flanks included. The labels stay the teacher's,
@@ -2395,7 +2433,11 @@ def train_model(
     print("epoch  position  chain  species  full    breaks  ins-recall  span-end" + ("  viterbi-position  viterbi-full" if lattice is not None else ""))
     final: dict[str, float] = {}
     allowed_labels = torch.from_numpy(SEGMENT_ALLOWED)
+    # the path loss's masks: a residue that claims no segment (id 0) may take any label
+    free_labels = torch.from_numpy(np.concatenate([np.ones((1, OUTPUT_VOCAB), dtype=bool), SEGMENT_ALLOWED[1:]]))
+    unreachable_segments = 0
     crf_terms = lattice.crf_terms if lattice is not None else None
+    lattice_partition = (lambda *a: lattice.log_partition_scan(*a) if lattice.scan else lattice.log_partition(*a)) if lattice is not None else None
     if lattice is not None:
         lattice.scan = args.crf_scan
         if args.crf_scan and args.compile_crf and device.type == "cuda":
@@ -2421,7 +2463,7 @@ def train_model(
         # batches are slices of it, assembled on the device.
         data = prepare_epoch(
             training, rng, not args.no_augment, args.max_flank, args.truncation_3p_rate, args.extra_flank_rate,
-            args.tail_stub_rate, args.mask_row_rate, args.neighbour_rate,
+            args.tail_stub_rate, args.mask_row_rate, args.neighbour_rate, args.neighbour_chain_rate,
         )
         order = batch_order(data.lengths, args.batch_size, rng, args.length_buckets)
         losses: list[float] = []
@@ -2436,7 +2478,8 @@ def train_model(
             per_position = F.cross_entropy(
                 logits.transpose(1, 2), targets, label_smoothing=LABEL_SMOOTHING, reduction="none"
             )
-            if args.segment_weight:
+            path_segments = args.segment_weight and args.segment_loss == "path" and lattice is not None
+            if args.segment_weight and not path_segments:
                 # The set-valued loss: -log of the probability the residue's label is one of its
                 # segment's, so a residue in the CDR2 is right with any CDR2 position.
                 longest = segments.shape[1]
@@ -2466,6 +2509,24 @@ def train_model(
                     emissions = F.pad(emissions, (0, 0, 0, bucket - width))
                     labels = F.pad(labels, (0, bucket - width), value=PAD)
                 partition, gold = crf_terms(emissions, labels, lengths, chain_index)
+                if path_segments and (~numbered).any():
+                    # The segment loss over whole paths: -log of the share of the lattice's probability that
+                    # lies on paths whose every residue has a label of its own segment. A path of the lattice
+                    # (positions that only rise, insertions only at legal sites) cannot be a lone run of
+                    # insertions or a numbering that stops short, which the per-residue sets let through.
+                    seg_ids = F.pad(segments[:, :width].to(device), (0, emissions.shape[1] - width))
+                    constrained = lattice_partition(
+                        emissions.masked_fill(~free_labels.to(device)[seg_ids], NEG), lengths, chain_index
+                    )
+                    seg_rows = ~numbered.to(device)
+                    reachable = constrained > NEG / 2
+                    unreachable_segments += int((seg_rows & ~reachable).sum())
+                    use = seg_rows & reachable
+                    if use.any():
+                        row_weight = torch.from_numpy(data.weight[batch]).to(device)
+                        loss_segment = args.segment_weight * (row_weight * (partition - constrained))[use].sum() / (
+                            row_weight * lengths
+                        )[use].sum()
                 on_lattice = (gold > NEG / 2) & numbered
                 off_lattice += int((~on_lattice & numbered).sum())
                 if on_lattice.any() and args.crf_weight:
@@ -2508,6 +2569,9 @@ def train_model(
                 else ""
             )
         )
+        if unreachable_segments:
+            print(f"epoch {epoch}: {unreachable_segments} segment rows had no lattice path inside their segments (left out of the path loss)")
+            unreachable_segments = 0
         if off_lattice:
             print(f"epoch {epoch}: {off_lattice} training rows were not paths of the lattice (cross-entropy only)")
         if args.checkpoint_every and epoch % args.checkpoint_every == 0:
@@ -2818,6 +2882,10 @@ def parse_args() -> argparse.Namespace:
         "--epoch-rows rows, at least --min-per-group of each chain|species group, and "
         "weights the rows by the inverse of their group's count in the draw",
     )
+    parser.add_argument("--boost", default="", help="comma list of chain|species=factor (e.g. vnar|shark=4): upsample those "
+                        "teacher groups by the factor, with replacement if need be, and weigh them by it")
+    parser.add_argument("--neighbour-chain-rate", type=float, default=NEIGHBOUR_CHAIN_RATE,
+                        help="chance that a row with a neighbour domain gets one more, up to the context (long inputs)")
     parser.add_argument("--epoch-rows", type=int, default=1_000_000, help="rows drawn per epoch (default 1M)")
     parser.add_argument("--epoch-offset", type=int, default=0,
                         help="added to the epoch number in the seed of each epoch's draw: a continued run "
@@ -2836,6 +2904,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segment-share", type=float, default=0.5,
                         help="share of an epoch's --epoch-rows drawn from --segment-parquet (default 0.5: half "
                         "numbered, half segment-only)")
+    parser.add_argument("--segment-loss", choices=["path", "residue"], default="path",
+                        help="how a segment-only row is scored: over whole lattice paths (default: -log of the probability "
+                        "of the paths whose every residue has a label of its segment) or per residue (a set-valued "
+                        "cross entropy, which a run of insertions satisfies); path needs the transition lattice")
     parser.add_argument("--segment-weight", type=float, default=1.0,
                         help="weight of the set-valued segment loss, computed on every row (0 switches it off)")
     parser.add_argument("--crf-scan", action=argparse.BooleanOptionalAction, default=True,
@@ -2941,6 +3013,7 @@ def main() -> None:
         )
     print(f"device: {DEVICE}")
     resample = None
+    boost = {name: float(factor) for name, factor in (item.rsplit("=", 1) for item in args.boost.split(",") if item)}
     if args.teacher_parquet is not None:
         corpus = TeacherCorpus(args.teacher_parquet)
         training_pools, validation_pools = corpus.pools(args.validation_cap, rng)
@@ -2958,7 +3031,7 @@ def main() -> None:
             if segment_corpus is not None:
                 seed = epoch + args.epoch_offset
                 numbered = balanced_rows(corpus, training_pools, args.epoch_rows - segment_rows, args.min_per_group,
-                                         np.random.default_rng([args.seed, 2, seed]), f"epoch {epoch}")
+                                         np.random.default_rng([args.seed, 2, seed]), f"epoch {epoch}", boost)
                 return numbered + segment_corpus.draw(segment_rows, np.random.default_rng([args.seed, 4, seed]),
                                                       f"epoch {epoch}")
             if args.focus_chains:
@@ -2966,7 +3039,7 @@ def main() -> None:
                                     args.focus_share, np.random.default_rng([args.seed, 3, epoch + args.epoch_offset]),
                                     f"epoch {epoch}")
             return balanced_rows(corpus, training_pools, args.epoch_rows, args.min_per_group,
-                                 np.random.default_rng([args.seed, 2, epoch + args.epoch_offset]), f"epoch {epoch}")
+                                 np.random.default_rng([args.seed, 2, epoch + args.epoch_offset]), f"epoch {epoch}", boost)
 
         training = resample(1)
         rows = validation  # all the metadata the manifest needs; the epoch's rows stay with train_model
