@@ -2107,14 +2107,19 @@ def self_check_lattice() -> None:
 
 
 CRF_BUCKETS = (136, 168, 200)  # the residue-row widths the compiled forward algorithm is built for
+CRF_MAX_WIDTH = 264  # the widest batch the sequence-level (CRF) loss covers
 CRF_STRIDE = 64  # past the last bucket (long contexts), one bucket per this many residues
 
 
 def crf_buckets() -> tuple[int, ...]:
-    """The compiled widths: the fixed short ones under MAX_RESIDUES, then one every CRF_STRIDE, then MAX_RESIDUES."""
-    sizes = {size for size in CRF_BUCKETS if size < MAX_RESIDUES}
-    sizes.update(range(max(CRF_BUCKETS) + CRF_STRIDE, MAX_RESIDUES, CRF_STRIDE))
-    sizes.add(MAX_RESIDUES)
+    """The compiled widths: the fixed short ones, then one every CRF_STRIDE up to CRF_MAX_WIDTH. The forward
+    algorithm is one step per residue row and torch.compile unrolls it, so a wider graph compiles for far longer
+    (a 512-row graph had not finished after twelve minutes): batches wider than the last bucket skip the sequence-level
+    loss and train on the per-position and segment losses only."""
+    cap = min(MAX_RESIDUES, CRF_MAX_WIDTH)
+    sizes = {size for size in CRF_BUCKETS if size < cap}
+    sizes.update(range(max(CRF_BUCKETS) + CRF_STRIDE, cap, CRF_STRIDE))
+    sizes.add(cap)
     return tuple(sorted(sizes))
 
 
@@ -2396,15 +2401,18 @@ def train_model(
                 width = int(lengths.max())
                 emissions = F.log_softmax(logits[:, 1 : width + 1], dim=-1)
                 labels = targets[:, 1 : width + 1]
-                if crf_compiled:
+                if crf_compiled and width <= min(MAX_RESIDUES, CRF_MAX_WIDTH):
                     # The compiled forward algorithm wants a few fixed shapes: pad the residue rows
                     # to the next bucket (the padding is masked by `lengths`).
                     bucket = next(size for size in crf_buckets() if size >= width)
                     emissions = F.pad(emissions, (0, 0, 0, bucket - width))
                     labels = F.pad(labels, (0, bucket - width), value=PAD)
-                partition, gold = crf_terms(emissions, labels, lengths, chain_index)
-                on_lattice = (gold > NEG / 2) & numbered
-                off_lattice += int((~on_lattice & numbered).sum())
+                if width <= min(MAX_RESIDUES, CRF_MAX_WIDTH):
+                    partition, gold = crf_terms(emissions, labels, lengths, chain_index)
+                    on_lattice = (gold > NEG / 2) & numbered
+                    off_lattice += int((~on_lattice & numbered).sum())
+                else:
+                    on_lattice = torch.zeros_like(numbered)  # wider than the CRF covers
                 if on_lattice.any() and args.crf_weight:
                     row_weight = torch.from_numpy(data.weight[batch]).to(device)
                     sequence_loss = (row_weight * (partition - gold))[on_lattice].sum() / (
