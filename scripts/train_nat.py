@@ -1818,6 +1818,30 @@ def insertion_anchor_is_legal(position: int) -> bool:
     return position in CDR_INSERTION_STARTS or not any(start <= position <= end for start, end in CDR_RANGES)
 
 
+SCAN_BLOCK = 32  # residue rows per compiled block of the scan
+
+
+def forward_block(
+    alpha: torch.Tensor, positions: torch.Tensor, skip: torch.Tensor, insert: torch.Tensor, active: torch.Tensor,
+    step_from: torch.Tensor, step_to: torch.Tensor, excess: torch.Tensor, insertion: torch.Tensor,
+    skip_score: torch.Tensor, floor: float,
+) -> torch.Tensor:
+    """SCAN_BLOCK rows of the forward algorithm: alpha [batch, STATES] in, alpha after the block out.
+    `positions` [batch, block, 128], `skip` and `insert` [batch, block], `active` [batch, block] (False past a
+    sequence's end: alpha passes through). The same recurrence as Lattice.log_partition, as a function of
+    tensors only, so that torch.compile builds one small graph that every block of every width reuses."""
+    for row in range(positions.shape[1]):
+        floor_term = torch.logcumsumexp(alpha, dim=1)[:, :-1] + floor
+        contribution = alpha.gather(1, step_from) + excess
+        peak = torch.full_like(alpha, NEG).scatter_reduce(1, step_to, contribution, "amax", include_self=True).detach()
+        total = torch.exp(NEG - peak).scatter_add(1, step_to, torch.exp(contribution - peak.gather(1, step_to)))
+        arrive = torch.logaddexp(floor_term, (peak + torch.log(total))[:, 1:])
+        stay = torch.logaddexp(alpha + skip_score + skip[:, row, None], alpha + insertion + insert[:, row, None])
+        moved = torch.cat([stay[:, :1], torch.logaddexp(positions[:, row] + arrive, stay[:, 1:])], dim=1).clamp(min=NEG)
+        alpha = torch.where(active[:, row, None], moved, alpha)
+    return alpha
+
+
 class Lattice(nn.Module):
     """The Viterbi's lattice of src/nat/decode.rs, as sums for the loss and as the read-off.
 
@@ -1862,6 +1886,7 @@ class Lattice(nn.Module):
         self.register_buffer("end_listed", end_listed)
         self.table = table
         self.learn = learn
+        self.scan = False  # crf_terms sums with the block scan (the training script switches it on)
         self.register_buffer("step_from", step_from)
         self.register_buffer("step_to", step_to)
         self.register_buffer("step_listed", step_listed)
@@ -1926,6 +1951,35 @@ class Lattice(nn.Module):
             alpha = torch.where((row < lengths)[:, None], moved, alpha)
         return torch.logsumexp(alpha + self.end_score[chains], dim=1)
 
+    def log_partition_scan(self, emissions: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor) -> torch.Tensor:
+        """log_partition as a scan over blocks of SCAN_BLOCK rows: the same sums, but the graph torch.compile
+        sees is one block, whatever the sequence length, so a 512-row batch compiles as fast as a 64-row one.
+        Rows past the last block are padded and masked by `lengths`."""
+        _, insertion, excess = self.effective()
+        step_from, step_to, excess = self.step_from[chains], self.step_to[chains], excess[chains]
+        insertion = insertion[chains]
+        batch, rows, _ = emissions.shape
+        padded = -(-rows // SCAN_BLOCK) * SCAN_BLOCK
+        emissions = F.pad(emissions, (0, 0, 0, padded - rows))
+        active = torch.arange(padded, device=emissions.device)[None, :] < lengths[:, None]
+        positions = emissions[:, :, POSITION_MIN : POSITION_MAX + 1]
+        skip, insert = emissions[:, :, SKIP], emissions[:, :, INSERTION]
+        block = getattr(self, "compiled_block", None) or forward_block
+        alpha = emissions.new_full((batch, STATES), NEG)
+        alpha[:, 0] = 0.0
+        for low in range(0, padded, SCAN_BLOCK):
+            high = low + SCAN_BLOCK
+            alpha = block(
+                alpha, positions[:, low:high].contiguous(), skip[:, low:high].contiguous(),
+                insert[:, low:high].contiguous(), active[:, low:high].contiguous(),
+                step_from, step_to, excess, insertion, self.skip_score, self.floor,
+            )
+        return torch.logsumexp(alpha + self.end_score[chains], dim=1)
+
+    def compile_scan(self, mode: str) -> None:
+        """Compile the scan's block step (once; every width and batch reuses it)."""
+        self.compiled_block = torch.compile(forward_block, mode=mode, dynamic=False)
+
     def gold_score(
         self, emissions: torch.Tensor, labels: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor
     ) -> torch.Tensor:
@@ -1956,7 +2010,8 @@ class Lattice(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`(log_partition, gold_score)` per sequence: the two sums of the sequence-level loss,
         in one function so that `torch.compile` can fuse the whole forward algorithm."""
-        return self.log_partition(emissions, lengths, chains), self.gold_score(emissions, labels, lengths, chains)
+        partition = self.log_partition_scan(emissions, lengths, chains) if self.scan else self.log_partition(emissions, lengths, chains)
+        return partition, self.gold_score(emissions, labels, lengths, chains)
 
     @torch.no_grad()
     def viterbi(self, emissions: torch.Tensor, lengths: torch.Tensor, chains: torch.Tensor) -> torch.Tensor:
@@ -2112,10 +2167,8 @@ CRF_STRIDE = 64  # past the last bucket (long contexts), one bucket per this man
 
 
 def crf_buckets() -> tuple[int, ...]:
-    """The compiled widths: the fixed short ones, then one every CRF_STRIDE up to CRF_MAX_WIDTH. The forward
-    algorithm is one step per residue row and torch.compile unrolls it, so a wider graph compiles for far longer
-    (a 512-row graph had not finished after twelve minutes): batches wider than the last bucket skip the sequence-level
-    loss and train on the per-position and segment losses only."""
+    """The widths of the unrolled (--no-crf-scan) compiled forward algorithm: the fixed short ones, then one every
+    CRF_STRIDE up to CRF_MAX_WIDTH. Unrolled, torch.compile is slow beyond a few hundred rows; the scan has no such cap."""
     cap = min(MAX_RESIDUES, CRF_MAX_WIDTH)
     sizes = {size for size in CRF_BUCKETS if size < cap}
     sizes.update(range(max(CRF_BUCKETS) + CRF_STRIDE, cap, CRF_STRIDE))
@@ -2343,14 +2396,19 @@ def train_model(
     final: dict[str, float] = {}
     allowed_labels = torch.from_numpy(SEGMENT_ALLOWED)
     crf_terms = lattice.crf_terms if lattice is not None else None
-    crf_compiled = False
-    if lattice is not None and args.compile_crf and device.type == "cuda":
-        # The forward algorithm is a Python loop of ~200 rows of small operations: eagerly it is
-        # tens of thousands of kernel launches per step (the step is CPU-bound). Compiled, the
-        # row's operations fuse, and the launches are replayed as CUDA graphs.
-        crf_terms = torch.compile(lattice.crf_terms, mode=args.compile_mode, dynamic=False)
-        crf_compiled = True
-        print(f"crf: torch.compile(mode={args.compile_mode}), residue rows padded to {crf_buckets()}")
+    if lattice is not None:
+        lattice.scan = args.crf_scan
+        if args.crf_scan and args.compile_crf and device.type == "cuda":
+            # The forward algorithm is a Python loop over residue rows: eagerly it is tens of thousands of kernel
+            # launches per step (the step is CPU-bound). The scan compiles one block of SCAN_BLOCK rows once and
+            # loops over blocks, so the graph does not grow with the sequence (an unrolled 512-row graph had not
+            # finished compiling after twelve minutes) and every width, up to the full context, is covered.
+            lattice.compile_scan(args.compile_mode)
+            print(f"crf: scan, torch.compile(mode={args.compile_mode}) of a {SCAN_BLOCK}-row block")
+        elif not args.crf_scan and args.compile_crf and device.type == "cuda":
+            crf_terms = torch.compile(lattice.crf_terms, mode=args.compile_mode, dynamic=False)
+            print(f"crf: unrolled torch.compile(mode={args.compile_mode}), residue rows padded to {crf_buckets()}")
+    crf_compiled = lattice is not None and not args.crf_scan and args.compile_crf and device.type == "cuda"
     step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -2401,18 +2459,15 @@ def train_model(
                 width = int(lengths.max())
                 emissions = F.log_softmax(logits[:, 1 : width + 1], dim=-1)
                 labels = targets[:, 1 : width + 1]
-                if crf_compiled and width <= min(MAX_RESIDUES, CRF_MAX_WIDTH):
+                if crf_compiled:
                     # The compiled forward algorithm wants a few fixed shapes: pad the residue rows
                     # to the next bucket (the padding is masked by `lengths`).
                     bucket = next(size for size in crf_buckets() if size >= width)
                     emissions = F.pad(emissions, (0, 0, 0, bucket - width))
                     labels = F.pad(labels, (0, bucket - width), value=PAD)
-                if width <= min(MAX_RESIDUES, CRF_MAX_WIDTH):
-                    partition, gold = crf_terms(emissions, labels, lengths, chain_index)
-                    on_lattice = (gold > NEG / 2) & numbered
-                    off_lattice += int((~on_lattice & numbered).sum())
-                else:
-                    on_lattice = torch.zeros_like(numbered)  # wider than the CRF covers
+                partition, gold = crf_terms(emissions, labels, lengths, chain_index)
+                on_lattice = (gold > NEG / 2) & numbered
+                off_lattice += int((~on_lattice & numbered).sum())
                 if on_lattice.any() and args.crf_weight:
                     row_weight = torch.from_numpy(data.weight[batch]).to(device)
                     sequence_loss = (row_weight * (partition - gold))[on_lattice].sum() / (
@@ -2783,6 +2838,9 @@ def parse_args() -> argparse.Namespace:
                         "numbered, half segment-only)")
     parser.add_argument("--segment-weight", type=float, default=1.0,
                         help="weight of the set-valued segment loss, computed on every row (0 switches it off)")
+    parser.add_argument("--crf-scan", action=argparse.BooleanOptionalAction, default=True,
+                        help="sum the CRF's forward algorithm as a scan over blocks of 32 rows, one compiled block "
+                        "for every width (default); --no-crf-scan compiles the unrolled loop, capped at 264 residues")
     parser.add_argument("--compile-crf", action=argparse.BooleanOptionalAction, default=True,
                         help="torch.compile the CRF term on CUDA (default on): ~200-row Python loop otherwise "
                         "leaves the GPU idle behind kernel launches")
