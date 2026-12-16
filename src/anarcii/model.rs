@@ -14,14 +14,19 @@
 //! - Feed-forward: `fc_2(relu(fc_1(x)))`.
 //! - The output projection `fc_out` runs once, after the last decoder layer.
 //!
-//! # No masks
+//! # Masks
 //!
 //! The reference masks padded positions and, for the decoder's self-attention, future
-//! positions. Neither is reachable here, so no mask is built. The input is one sequence
-//! bookended with `<SOS>` and `<EOS>` with no padding, so the source mask, which hides
-//! only `<PAD>`, would be all clear and change nothing. Every decoder call sees a single
-//! query token, whose key-value cache already holds every previous key, so a causal mask
-//! would be all clear too. A predicted `<PAD>` cannot pass the post-processing.
+//! positions. A causal mask is never reachable here: every decoder call sees a single
+//! query token, whose key-value cache already holds every previous key. A source mask is
+//! reachable only when sequences of different lengths are decoded together as one padded
+//! batch: then the keys of the padding must not take part in the encoder's self-attention
+//! or in the decoder's cross-attention, and [`key_mask`] builds the additive mask for it.
+//! One sequence on its own has no padding, so it gets no mask and runs exactly the
+//! unmasked arithmetic. A batch's decoder self-attention needs no mask: every row feeds
+//! one real or throw-away token per step, so every row's cache holds the same number of
+//! keys, all its own. Rows never exchange anything, so a row past its own length only
+//! computes tokens the caller discards.
 //!
 //! # Decoding
 //!
@@ -53,6 +58,29 @@ const HEAD_DIM: usize = HIDDEN / HEADS;
 fn heads(x: Tensor<3>, batch: usize, length: usize) -> Tensor<4> {
     x.reshape([batch, length, HEADS, HEAD_DIM]).swap_dims(1, 2)
 }
+
+/// The additive attention mask that hides the padding of a batch from the keys: `0` for the
+/// first `lengths[row]` keys of a row and a large negative number for the rest, shaped
+/// `[batch, 1, 1, width]` to broadcast over the heads and the queries. The softmax gives a
+/// hidden key exactly zero weight, so a padded row attends to what an unpadded one does.
+pub(crate) fn key_mask(
+    lengths: &[usize],
+    width: usize,
+    device: &burn::tensor::Device,
+) -> Tensor<4> {
+    let mut values = Vec::with_capacity(lengths.len() * width);
+    for &length in lengths {
+        values.extend((0..width).map(|key| if key < length { 0.0f32 } else { MASKED }));
+    }
+    Tensor::<4>::from_data(
+        burn::tensor::TensorData::new(values, [lengths.len(), 1, 1, width]),
+        device,
+    )
+}
+
+/// What a hidden key's score becomes. Finite, so that a row of nothing but hidden keys
+/// (never one that is read) can't make NaNs.
+const MASKED: f32 = -1.0e9;
 
 /// Keys and values after their projections, in per-head rows:
 /// `[batch, HEADS, length, HEAD_DIM]`.
@@ -98,12 +126,22 @@ impl MultiheadAttention {
 
     /// The scaled dot product over projected heads, then the output projection:
     /// `out_proj(softmax(q kᵀ / sqrt(HEAD_DIM)) v)`, with the softmax over the keys.
-    fn attend(&self, query: Tensor<4>, keys_values: &KeysValues) -> Tensor<3> {
+    ///
+    /// `mask`, if any, is added to the scores before the softmax; see [`key_mask`].
+    fn attend(
+        &self,
+        query: Tensor<4>,
+        keys_values: &KeysValues,
+        mask: Option<&Tensor<4>>,
+    ) -> Tensor<3> {
         let [batch, _, length, _] = query.dims();
         // Scores over the keys, per head: [batch, HEADS, length, key length]
-        let scores = query
+        let mut scores = query
             .matmul(keys_values.key.clone().transpose())
             .div_scalar((HEAD_DIM as f32).sqrt());
+        if let Some(mask) = mask {
+            scores = scores + mask.clone();
+        }
         let weights = activation::softmax(scores, 3);
         let attended = weights.matmul(keys_values.value.clone());
         // [batch, HEADS, length, HEAD_DIM] -> [batch, length, HEADS, HEAD_DIM] -> HIDDEN
@@ -113,7 +151,14 @@ impl MultiheadAttention {
 
     /// Self-attention: `x` is the query, and its keys and values join those in `cache`,
     /// which comes back holding both. Without a cache, `x` attends to itself alone.
-    fn forward_self(&self, x: Tensor<3>, cache: &mut Option<KeysValues>) -> Tensor<3> {
+    ///
+    /// `mask` hides keys of a padded batch from every query, as in [`attend`](Self::attend).
+    fn forward_self(
+        &self,
+        x: Tensor<3>,
+        cache: &mut Option<KeysValues>,
+        mask: Option<&Tensor<4>>,
+    ) -> Tensor<3> {
         let [batch, length, _] = x.dims();
         let mut keys_values = self.project_keys_values(&x);
         if let Some(previous) = cache.take() {
@@ -121,7 +166,7 @@ impl MultiheadAttention {
             keys_values.value = Tensor::cat(vec![previous.value, keys_values.value], 2);
         }
         let query = heads(self.qkv.query.forward(x), batch, length);
-        let output = self.attend(query, &keys_values);
+        let output = self.attend(query, &keys_values, mask);
         *cache = Some(keys_values);
         output
     }
@@ -159,8 +204,8 @@ pub struct EncoderLayer {
 impl EncoderLayer {
     /// The reference's forward: `norm(x + self_attention(x))`, then
     /// `norm(x + feedforward(x))`.
-    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let attended = self.self_attention.forward_self(x.clone(), &mut None);
+    fn forward(&self, x: Tensor<3>, mask: Option<&Tensor<4>>) -> Tensor<3> {
+        let attended = self.self_attention.forward_self(x.clone(), &mut None, mask);
         let x = self.self_attn_layer_norm.forward(x + attended);
         let fed = self.positionwise_feedforward.forward(x.clone());
         self.ff_layer_norm.forward(x + fed)
@@ -193,8 +238,9 @@ impl DecoderLayer {
         x: Tensor<3>,
         enc_keys_values: &KeysValues,
         cache: &mut Option<KeysValues>,
+        cross_mask: Option<&Tensor<4>>,
     ) -> Tensor<3> {
-        let self_attn = self.self_attention.forward_self(x.clone(), cache);
+        let self_attn = self.self_attention.forward_self(x.clone(), cache, None);
         let x = self.self_attn_layer_norm.forward(x + self_attn);
 
         let [batch, length, _] = x.dims();
@@ -203,7 +249,9 @@ impl DecoderLayer {
             batch,
             length,
         );
-        let enc_attn = self.encoder_attention.attend(query, enc_keys_values);
+        let enc_attn = self
+            .encoder_attention
+            .attend(query, enc_keys_values, cross_mask);
         let x = self.enc_attn_layer_norm.forward(x + enc_attn);
 
         let fed = self.positionwise_feedforward.forward(x.clone());
@@ -226,6 +274,15 @@ impl Encoder {
     /// The reference's forward: the token embedding scaled by `sqrt(HIDDEN)` plus the
     /// positional embedding, then every layer.
     pub(crate) fn forward(&self, src: Tensor<2, Int>) -> Tensor<3> {
+        self.forward_masked(src, None)
+    }
+
+    /// [`forward`](Self::forward) over a padded batch: `mask` hides the padding's keys.
+    pub(crate) fn forward_masked(
+        &self,
+        src: Tensor<2, Int>,
+        mask: Option<&Tensor<4>>,
+    ) -> Tensor<3> {
         let [_, length] = src.dims();
         let positions =
             Tensor::<1, Int>::arange(0..length as i64, &src.device()).reshape([1, length]);
@@ -233,7 +290,7 @@ impl Encoder {
         let mut x = self.tok_embedding.forward(src).mul_scalar(scale)
             + self.pos_embedding.forward(positions);
         for layer in &self.layers {
-            x = layer.forward(x);
+            x = layer.forward(x, mask);
         }
         x
     }
@@ -258,12 +315,16 @@ pub struct DecoderState {
     cross: Vec<KeysValues>,
     /// What each layer's self-attention has seen so far.
     caches: Vec<Option<KeysValues>>,
+    /// Hides the padding of the encoder's output from the cross-attention, when the run
+    /// decodes a padded batch.
+    cross_mask: Option<Tensor<4>>,
 }
 
 impl Decoder {
-    /// The state a decoding run starts from, given the encoder's output. The encoder's keys
+    /// The state a decoding run starts from, given the encoder's output and the mask over its
+    /// padding, if it has any. The encoder's keys
     /// and values are projected here, once for the whole run: every step reads the same.
-    fn start(&self, enc_src: &Tensor<3>) -> DecoderState {
+    fn start(&self, enc_src: &Tensor<3>, cross_mask: Option<Tensor<4>>) -> DecoderState {
         DecoderState {
             cross: self
                 .layers
@@ -271,6 +332,7 @@ impl Decoder {
                 .map(|layer| layer.encoder_attention.project_keys_values(enc_src))
                 .collect(),
             caches: vec![None; self.layers.len()],
+            cross_mask,
         }
     }
 
@@ -290,7 +352,7 @@ impl Decoder {
         for ((layer, enc_keys_values), cache) in
             self.layers.iter().zip(&state.cross).zip(&mut state.caches)
         {
-            x = layer.forward(x, enc_keys_values, cache);
+            x = layer.forward(x, enc_keys_values, cache, state.cross_mask.as_ref());
         }
         self.fc_out.forward(x)
     }
@@ -314,7 +376,23 @@ impl Model {
     /// What a decoding run over a sequence keeps between its steps. `enc_src` is that
     /// sequence's output of [`encode`](Self::encode).
     pub(crate) fn decoder_state(&self, enc_src: &Tensor<3>) -> DecoderState {
-        self.decoder.start(enc_src)
+        self.decoder.start(enc_src, None)
+    }
+
+    /// [`encode`](Self::encode) for a batch padded to one length: `mask` is the
+    /// [`key_mask`] of the rows' real lengths.
+    pub(crate) fn encode_masked(&self, src: Tensor<2, Int>, mask: &Tensor<4>) -> Tensor<3> {
+        self.encoder.forward_masked(src, Some(mask))
+    }
+
+    /// [`decoder_state`](Self::decoder_state) for a padded batch: the cross-attention of
+    /// every step hides the padding `mask` marks.
+    pub(crate) fn decoder_state_masked(
+        &self,
+        enc_src: &Tensor<3>,
+        mask: Tensor<4>,
+    ) -> DecoderState {
+        self.decoder.start(enc_src, Some(mask))
     }
 
     /// One decoding step: the logits of every output token, for the token in `input`.

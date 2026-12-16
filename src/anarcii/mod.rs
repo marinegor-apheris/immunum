@@ -25,6 +25,7 @@ pub(crate) mod tokenizer;
 pub(crate) mod weights;
 
 use crate::alignment::AlignedPosition;
+use crate::nat::NatDevice;
 use crate::types::Chain;
 
 /// The most residues a model reads; the reference numbers longer sequences through a window
@@ -59,7 +60,7 @@ impl crate::types::Method {
     /// single-pass model, which has its own checkpoint outside the ANARCII suite.
     pub(crate) fn model_kind(self) -> Option<ModelKind> {
         use crate::types::Method;
-        Some(match self {
+        Some(match self.on_cpu() {
             Method::Alignment => return None,
             Method::Nat | Method::NatCpu | Method::NatGpu => return None,
             Method::AnarciiAntibody | Method::BurnAntibody => ModelKind::AntibodyAccuracy,
@@ -67,7 +68,20 @@ impl crate::types::Method {
             Method::AnarciiTcr | Method::BurnTcr => ModelKind::TcrAccuracy,
             Method::AnarciiTcrSpeed | Method::BurnTcrSpeed => ModelKind::TcrSpeed,
             Method::AnarciiVnar | Method::BurnVnar => ModelKind::Vnar,
+            gpu => unreachable!("{gpu:?} has no CPU twin"),
         })
+    }
+}
+
+impl crate::types::Method {
+    /// The device this method's ANARCII model runs on: the GPU for the `:gpu` methods and only
+    /// for them. A GPU is never chosen automatically.
+    pub(crate) fn model_device(self) -> NatDevice {
+        if self.is_gpu_model() {
+            NatDevice::Gpu
+        } else {
+            NatDevice::Cpu
+        }
     }
 }
 
@@ -121,21 +135,49 @@ pub(crate) struct ModelNumbering {
     pub states: Vec<AlignedPosition>,
 }
 
-/// Number `sequence` with `kind` as the ANARCII package does.
+/// Number `sequence` with `kind` as the ANARCII package does, on `device`.
 ///
 /// An error when the model couldn't number it: its score is below the model's cut-off, or it
 /// predicted something that isn't a numbering.
-pub(crate) fn number(sequence: &str, kind: ModelKind) -> Result<ModelNumbering, Failure> {
+pub(crate) fn number(
+    sequence: &str,
+    kind: ModelKind,
+    device: NatDevice,
+) -> Result<ModelNumbering, Failure> {
     refuse_long(sequence)?;
-    decode::run(sequence, kind)
+    decode::run_on(sequence, kind, device)
 }
 
-/// Align `sequence` with `kind`, leaving its score to the annotator's minimum confidence.
+/// Align `sequence` with `kind` on `device`, leaving its score to the annotator's minimum
+/// confidence.
 ///
 /// An error when the model's output is no numbering.
-pub(crate) fn align(sequence: &str, kind: ModelKind) -> Result<ModelNumbering, Failure> {
+pub(crate) fn align(
+    sequence: &str,
+    kind: ModelKind,
+    device: NatDevice,
+) -> Result<ModelNumbering, Failure> {
     refuse_long(sequence)?;
-    decode::align(sequence, kind)
+    decode::align_on(sequence, kind, device)
+}
+
+/// [`number`] for many sequences at once, decoded together in padded batches: one result per
+/// sequence, in order, each the numbering the sequence gets alone.
+pub(crate) fn number_many(
+    sequences: &[&str],
+    kind: ModelKind,
+    device: NatDevice,
+) -> Vec<Result<ModelNumbering, Failure>> {
+    decode::run_many(sequences, kind, device)
+}
+
+/// [`align`] for many sequences at once; see [`number_many`].
+pub(crate) fn align_many(
+    sequences: &[&str],
+    kind: ModelKind,
+    device: NatDevice,
+) -> Vec<Result<ModelNumbering, Failure>> {
+    decode::align_many(sequences, kind, device)
 }
 
 /// The model reads a bounded context, so a longer sequence is refused before it runs.

@@ -23,7 +23,7 @@ mod decode;
 pub(crate) use decode::{time_end_to_end, time_forward};
 mod model;
 mod weights;
-pub(crate) use weights::{gpu_status, max_residues, NatDevice};
+pub(crate) use weights::{device_of, gpu_status, max_residues, NatDevice};
 
 use crate::types::Chain;
 

@@ -297,12 +297,122 @@ pub enum Method {
     /// build has and Burn finds first. An error when there is none.
     #[strum(to_string = "nat:gpu", serialize = "nat:gpu", ascii_case_insensitive)]
     NatGpu,
+
+    // The ANARCII and `burn_*` models on a GPU. Appended after the rest: a pickled annotator
+    // stores a method as its position in this list.
+    /// `anarcii_antibody` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "anarcii_antibody:gpu",
+        serialize = "anarcii_antibody:gpu",
+        ascii_case_insensitive
+    )]
+    AnarciiAntibodyGpu,
+    /// `anarcii_antibody_speed` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "anarcii_antibody_speed:gpu",
+        serialize = "anarcii_antibody_speed:gpu",
+        ascii_case_insensitive
+    )]
+    AnarciiAntibodySpeedGpu,
+    /// `anarcii_tcr` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "anarcii_tcr:gpu",
+        serialize = "anarcii_tcr:gpu",
+        ascii_case_insensitive
+    )]
+    AnarciiTcrGpu,
+    /// `anarcii_tcr_speed` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "anarcii_tcr_speed:gpu",
+        serialize = "anarcii_tcr_speed:gpu",
+        ascii_case_insensitive
+    )]
+    AnarciiTcrSpeedGpu,
+    /// `anarcii_vnar` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "anarcii_vnar:gpu",
+        serialize = "anarcii_vnar:gpu",
+        ascii_case_insensitive
+    )]
+    AnarciiVnarGpu,
+    /// `burn_antibody` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "burn_antibody:gpu",
+        serialize = "burn_antibody:gpu",
+        ascii_case_insensitive
+    )]
+    BurnAntibodyGpu,
+    /// `burn_antibody_speed` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "burn_antibody_speed:gpu",
+        serialize = "burn_antibody_speed:gpu",
+        ascii_case_insensitive
+    )]
+    BurnAntibodySpeedGpu,
+    /// `burn_tcr` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "burn_tcr:gpu",
+        serialize = "burn_tcr:gpu",
+        ascii_case_insensitive
+    )]
+    BurnTcrGpu,
+    /// `burn_tcr_speed` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "burn_tcr_speed:gpu",
+        serialize = "burn_tcr_speed:gpu",
+        ascii_case_insensitive
+    )]
+    BurnTcrSpeedGpu,
+    /// `burn_vnar` on the GPU, from plain Python only; see [`Method::is_gpu_model`]
+    #[strum(
+        to_string = "burn_vnar:gpu",
+        serialize = "burn_vnar:gpu",
+        ascii_case_insensitive
+    )]
+    BurnVnarGpu,
 }
 
 impl Method {
     /// Whether this is one of the single-pass `nat` methods.
     pub fn is_nat(self) -> bool {
         matches!(self, Method::Nat | Method::NatCpu | Method::NatGpu)
+    }
+
+    /// Whether this is an ANARCII or `burn_*` method on the GPU (`anarcii_antibody:gpu` and
+    /// the like). Such a method runs only when asked for by name, never picked automatically, and
+    /// only from plain Python: a Polars expression refuses it.
+    pub fn is_gpu_model(self) -> bool {
+        matches!(
+            self,
+            Method::AnarciiAntibodyGpu
+                | Method::AnarciiAntibodySpeedGpu
+                | Method::AnarciiTcrGpu
+                | Method::AnarciiTcrSpeedGpu
+                | Method::AnarciiVnarGpu
+                | Method::BurnAntibodyGpu
+                | Method::BurnAntibodySpeedGpu
+                | Method::BurnTcrGpu
+                | Method::BurnTcrSpeedGpu
+                | Method::BurnVnarGpu
+        )
+    }
+
+    /// This method with the GPU suffix removed: the method the GPU one numbers like, on the
+    /// CPU. Every other method is its own.
+    pub fn on_cpu(self) -> Method {
+        match self {
+            Method::AnarciiAntibodyGpu => Method::AnarciiAntibody,
+            Method::AnarciiAntibodySpeedGpu => Method::AnarciiAntibodySpeed,
+            Method::AnarciiTcrGpu => Method::AnarciiTcr,
+            Method::AnarciiTcrSpeedGpu => Method::AnarciiTcrSpeed,
+            Method::AnarciiVnarGpu => Method::AnarciiVnar,
+            Method::BurnAntibodyGpu => Method::BurnAntibody,
+            Method::BurnAntibodySpeedGpu => Method::BurnAntibodySpeed,
+            Method::BurnTcrGpu => Method::BurnTcr,
+            Method::BurnTcrSpeedGpu => Method::BurnTcrSpeed,
+            Method::BurnVnarGpu => Method::BurnVnar,
+            other => other,
+        }
     }
 
     /// Whether this method numbers with an ANARCII model, which needs the `anarcii` feature.
@@ -315,7 +425,7 @@ impl Method {
     /// the annotator's `min_confidence`.
     pub fn uses_anarcii_rules(self) -> bool {
         matches!(
-            self,
+            self.on_cpu(),
             Method::AnarciiAntibody
                 | Method::AnarciiAntibodySpeed
                 | Method::AnarciiTcr
@@ -327,7 +437,7 @@ impl Method {
     /// Whether this method numbers `chain`. The model methods number the chain family of their
     /// checkpoint: antibody, TCR, or heavy for the VNAR model. Alignment numbers every chain.
     pub fn supports_chain(self, chain: Chain) -> bool {
-        match self {
+        match self.on_cpu() {
             Method::Alignment => true,
             Method::AnarciiAntibody
             | Method::AnarciiAntibodySpeed
@@ -340,12 +450,13 @@ impl Method {
             Method::AnarciiVnar | Method::BurnVnar => chain == Chain::IGH,
             // The single-pass model carries every chain in its one vocabulary.
             Method::Nat | Method::NatCpu | Method::NatGpu => ALL_CHAINS.contains(&chain),
+            gpu => unreachable!("`on_cpu` removed the GPU suffix of {gpu:?}"),
         }
     }
 
     /// The chains this method numbers, for an error message.
     pub fn chain_description(self) -> &'static str {
-        match self {
+        match self.on_cpu() {
             Method::Alignment => "every",
             Method::AnarciiAntibody
             | Method::AnarciiAntibodySpeed
@@ -359,6 +470,7 @@ impl Method {
             Method::Nat | Method::NatCpu | Method::NatGpu => {
                 "antigen receptors (IGH, IGK, IGL, TRA, TRB, TRG, TRD)"
             }
+            gpu => unreachable!("`on_cpu` removed the GPU suffix of {gpu:?}"),
         }
     }
 
@@ -379,6 +491,16 @@ impl Method {
             Method::Nat => "nat",
             Method::NatCpu => "nat:cpu",
             Method::NatGpu => "nat:gpu",
+            Method::AnarciiAntibodyGpu => "anarcii_antibody:gpu",
+            Method::AnarciiAntibodySpeedGpu => "anarcii_antibody_speed:gpu",
+            Method::AnarciiTcrGpu => "anarcii_tcr:gpu",
+            Method::AnarciiTcrSpeedGpu => "anarcii_tcr_speed:gpu",
+            Method::AnarciiVnarGpu => "anarcii_vnar:gpu",
+            Method::BurnAntibodyGpu => "burn_antibody:gpu",
+            Method::BurnAntibodySpeedGpu => "burn_antibody_speed:gpu",
+            Method::BurnTcrGpu => "burn_tcr:gpu",
+            Method::BurnTcrSpeedGpu => "burn_tcr_speed:gpu",
+            Method::BurnVnarGpu => "burn_vnar:gpu",
         }
     }
 }

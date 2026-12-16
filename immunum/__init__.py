@@ -235,6 +235,14 @@ class Annotator:
             ``"nat:cpu"`` forces the CPU and ``"nat:gpu"`` forces the GPU; the latter raises
             ``immunum.Error`` with ``kind`` ``"device_unavailable"`` when there is none, before
             any sequence is numbered.
+            Add ``:gpu`` to an ``"anarcii_*"`` or ``"burn_*"`` method name
+            (``"anarcii_antibody:gpu"``, ``"burn_tcr_speed:gpu"``) to run its model on the GPU
+            (CUDA, Metal, ROCm or Vulkan, whichever the build has). The GPU is never chosen
+            automatically, only by this suffix, and it pays off only for many sequences
+            numbered together with `number_many`: one sequence is slower on a GPU than on the
+            CPU. The same ``immunum.Error`` with ``kind`` ``"device_unavailable"`` is raised
+            when there is no GPU, and a Polars expression raises it for every ``:gpu`` method of
+            these families, since its rows already run on every core.
             They read at most 200 residues: a longer sequence gets ``error_kind``
             ``"sequence_too_long"``. Their confidence is the model's score divided by 30,
             at most 1.
@@ -276,6 +284,39 @@ class Annotator:
             ``error_kind`` are set and all other fields are ``None``.
         """
         return NumberingResult(**self._annotator.number(sequence))
+
+    def number_many(self, sequences: list[str]) -> list[NumberingResult]:
+        """Number many sequences at once: one `NumberingResult` per sequence, in order.
+
+        Each result is what `number` returns for that sequence, including a result with
+        ``error`` and ``error_kind`` set for a sequence that can't be numbered: one bad
+        sequence does not raise for the whole list.
+
+        The ``"anarcii_*"`` and ``"burn_*"`` methods decode the sequences together in
+        padded batches (sorted by length, at most 16 at a time on the CPU and 256 on the GPU),
+        which is much faster per sequence on a GPU (``"anarcii_antibody:gpu"`` and the like):
+        a GPU takes about as long for 100 sequences as for one. On the CPU the gain is
+        modest. Every other method numbers the sequences one after the other.
+
+        ```python
+        from immunum import Annotator
+
+        annotator = Annotator(
+            chains=["ig"], scheme="imgt", method="anarcii_antibody:gpu"
+        )
+        results = annotator.number_many(sequences)
+        ```
+
+        Args:
+            sequences: Amino-acid sequence strings (single-letter codes).
+
+        Returns:
+            A list of `NumberingResult`, one per sequence, in the order given.
+        """
+        return [
+            NumberingResult(**result)
+            for result in self._annotator.number_many(list(sequences))
+        ]
 
     def number_domains(self, sequence: str) -> list[NumberingResult]:
         """Number every variable domain in a sequence, such as both domains of an scFv.

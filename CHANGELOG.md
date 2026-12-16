@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The ANARCII and `burn_*` models decode sequences in padded batches, and the Python `Annotator` has a batch call,
+  `number_many(sequences)`: one result per sequence, in order, an error result (not an exception) for a sequence that
+  can't be numbered. Each row's numbering equals the one-sequence numbering (padding is masked in the encoder's
+  self-attention and the decoder's cross-attention). On the CPU a batch is at most 16 sequences sorted by length; the
+  decoder keeps its tokens on the device and reads them back once.
+- `:gpu` on an ANARCII or `burn_*` method name (`anarcii_antibody:gpu`, `burn_tcr_speed:gpu`, ...) runs its model on the
+  GPU (the first backend built: CUDA, Metal, ROCm or Vulkan). It is never chosen automatically, it is an error
+  (`device_unavailable`) before any sequence is numbered when there is no GPU, and a Polars expression refuses it
+  (rows already run in parallel on the cores). It pays off with `number_many`, not one sequence at a time.
 - The single-pass `nat` method picks its device: `method="nat"` runs on the GPU from plain Python when the build
   has a GPU backend and one is present (CUDA, Metal, ROCm or Vulkan, whichever Burn finds first, enabled with the
   `cuda`, `metal`, `rocm` and `vulkan` Cargo features; the Python package is built with `metal`) and on the CPU

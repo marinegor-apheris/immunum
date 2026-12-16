@@ -160,6 +160,21 @@ impl Annotator {
     /// been through [`Annotator::with_method`] on this machine.
     #[cfg_attr(not(feature = "polars"), allow(dead_code))]
     pub(crate) fn for_polars(mut self) -> Result<Self> {
+        // A GPU for the ANARCII models is for the plain Python interface only: it pays off
+        // when one call numbers many sequences together, while the rows of an expression
+        // already run on every core, one sequence at a time.
+        if self.method.is_gpu_model() {
+            return Err(Error::DeviceUnavailable {
+                method: self.method,
+                reason: format!(
+                    "a Polars expression runs its rows in parallel on the CPU cores, where a \
+                     GPU does not help: use `{}` there, and `{}` from the Python `Annotator` \
+                     (`number` or `number_many`) for the GPU",
+                    self.method.on_cpu().name(),
+                    self.method.name()
+                ),
+            });
+        }
         if self.method == Method::Nat {
             self.method = Method::NatCpu;
         }
@@ -173,6 +188,20 @@ impl Annotator {
             }
         }
         Ok(self)
+    }
+
+    /// An error when `method` runs on a GPU and this machine or build has none to use.
+    #[cfg(feature = "anarcii")]
+    pub(crate) fn check_device(method: Method) -> Result<()> {
+        if method == Method::NatGpu || method.is_gpu_model() {
+            if let Err(reason) = crate::nat::gpu_status() {
+                return Err(Error::DeviceUnavailable {
+                    method,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// An annotator that numbers by alignment, from chains and a scheme.
@@ -212,14 +241,7 @@ impl Annotator {
 
         // An explicit GPU is an error now, before any sequence is numbered, when there is none.
         #[cfg(feature = "anarcii")]
-        if method == Method::NatGpu {
-            if let Err(reason) = crate::nat::gpu_status() {
-                return Err(Error::DeviceUnavailable {
-                    method,
-                    reason: reason.clone(),
-                });
-            }
-        }
+        Self::check_device(method)?;
 
         let matrices = chains
             .iter()
@@ -270,6 +292,90 @@ impl Annotator {
     pub fn number(&self, sequence: &str) -> Result<NumberingResult, SequenceError> {
         validate_sequence(sequence)?;
         Ok(self.best_domain(sequence)?.numbered_as(self.scheme))
+    }
+
+    /// Number many sequences with this annotator's [`Method`], one result per sequence, in the
+    /// order given: each is what [`Annotator::number`] returns for that sequence, an error
+    /// included. A sequence that can't be numbered doesn't stop the others.
+    ///
+    /// For the ANARCII and `burn_*` models the sequences are decoded together in padded batches,
+    /// sorted by length so the padding stays small, which is what makes the `:gpu` methods pay
+    /// off: the GPU is slow on one sequence and fast on many. Any other method numbers one
+    /// sequence after the other.
+    pub fn number_many(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
+        #[cfg(feature = "anarcii")]
+        if self.method.uses_model() && !self.method.is_nat() {
+            return self.number_many_with_model(sequences);
+        }
+        sequences
+            .iter()
+            .map(|sequence| self.number(sequence))
+            .collect()
+    }
+
+    /// [`number_many`](Self::number_many) for the ANARCII and `burn_*` models: the batched model
+    /// run, then the same steps [`number`](Self::number) takes for each sequence.
+    #[cfg(feature = "anarcii")]
+    fn number_many_with_model(
+        &self,
+        sequences: &[&str],
+    ) -> Vec<Result<NumberingResult, SequenceError>> {
+        use crate::anarcii::{align_many, number_many, MAX_SEQUENCE_LENGTH};
+
+        let method = self.method;
+        let kind = method
+            .model_kind()
+            .expect("every model method has a checkpoint");
+        let mut results: Vec<Option<Result<NumberingResult, SequenceError>>> =
+            (0..sequences.len()).map(|_| None).collect();
+        // The sequences the model runs on: the valid ones that fit its context
+        let mut runnable = Vec::new();
+        for (index, sequence) in sequences.iter().enumerate() {
+            if let Err(error) = validate_sequence(sequence) {
+                results[index] = Some(Err(error));
+            } else if sequence.len() > MAX_SEQUENCE_LENGTH {
+                results[index] = Some(Err(SequenceError::SequenceTooLong {
+                    length: sequence.len(),
+                    maximum: MAX_SEQUENCE_LENGTH,
+                }));
+            } else {
+                runnable.push(index);
+            }
+        }
+        let residues: Vec<&str> = runnable.iter().map(|&index| sequences[index]).collect();
+        let device = method.model_device();
+        let numberings = if method.uses_anarcii_rules() {
+            number_many(&residues, kind, device)
+        } else {
+            align_many(&residues, kind, device)
+        };
+        for (&index, numbering) in runnable.iter().zip(numberings) {
+            let sequence = sequences[index];
+            results[index] = Some(
+                numbering
+                    .map_err(|failure| SequenceError::ModelDeclined {
+                        score: failure.score,
+                        reason: failure.reason,
+                    })
+                    .and_then(|numbering| {
+                        self.model_domain_from(sequence, 0..sequence.len(), numbering)
+                    })
+                    .and_then(|domain| {
+                        if domain.confidence < self.min_confidence {
+                            Err(SequenceError::LowConfidence {
+                                confidence: domain.confidence,
+                                threshold: self.min_confidence,
+                            })
+                        } else {
+                            Ok(domain.numbered_as(self.scheme))
+                        }
+                    }),
+            );
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every sequence has a result"))
+            .collect()
     }
 
     /// Segment a sequence into FR/CDR regions
@@ -525,8 +631,6 @@ impl Annotator {
         part: Range<usize>,
         method: Method,
     ) -> Result<Domain, SequenceError> {
-        use crate::anarcii::{align, number, SCORE_SCALE};
-
         let residues = &sequence[part.clone()];
         let maximum = if method.is_nat() {
             crate::nat::max_residues()
@@ -578,15 +682,31 @@ impl Annotator {
                 .model_kind()
                 .expect("every model method has a checkpoint");
             if method.uses_anarcii_rules() {
-                number(residues, kind)
+                crate::anarcii::number(residues, kind, method.model_device())
             } else {
-                align(residues, kind)
+                crate::anarcii::align(residues, kind, method.model_device())
             }
             .map_err(|failure| SequenceError::ModelDeclined {
                 score: failure.score,
                 reason: failure.reason,
             })?
         };
+        self.model_domain_from(sequence, part, numbering)
+    }
+
+    // The domain a model's `numbering` of `sequence[part]` makes: the chain the annotator was
+    // built with, and the model's confidence, as `model_domain` and `number_many` both give it
+    #[cfg(feature = "anarcii")]
+    fn model_domain_from(
+        &self,
+        sequence: &str,
+        part: Range<usize>,
+        numbering: crate::anarcii::ModelNumbering,
+    ) -> Result<Domain, SequenceError> {
+        use crate::anarcii::SCORE_SCALE;
+
+        let method = self.method;
+        let residues = &sequence[part.clone()];
         if !self.chains.contains(&numbering.chain) {
             return Err(SequenceError::ChainMismatch {
                 chain: numbering.chain,
@@ -1753,6 +1873,58 @@ mod nat_device_tests {
         assert_eq!("NAT:GPU".parse::<Method>().unwrap(), Method::NatGpu);
         assert_eq!(Method::NatCpu.name(), "nat:cpu");
         assert!(Method::NatGpu.is_nat() && !Method::Alignment.is_nat());
+    }
+
+    #[test]
+    fn the_gpu_suffix_parses_on_the_model_methods_and_only_selects_the_gpu() {
+        for family in [
+            "anarcii_antibody",
+            "anarcii_antibody_speed",
+            "anarcii_tcr",
+            "anarcii_tcr_speed",
+            "anarcii_vnar",
+            "burn_antibody",
+            "burn_antibody_speed",
+            "burn_tcr",
+            "burn_tcr_speed",
+            "burn_vnar",
+        ] {
+            let cpu: Method = family.parse().unwrap();
+            let gpu: Method = format!("{family}:GPU").parse().unwrap();
+            assert_ne!(cpu, gpu);
+            assert!(gpu.is_gpu_model() && !cpu.is_gpu_model());
+            assert_eq!(gpu.on_cpu(), cpu);
+            assert_eq!(gpu.name(), format!("{family}:gpu"));
+            assert_eq!(gpu.model_kind(), cpu.model_kind());
+            assert_eq!(gpu.uses_anarcii_rules(), cpu.uses_anarcii_rules());
+            assert_eq!(cpu.model_device(), crate::nat::NatDevice::Cpu);
+            assert_eq!(gpu.model_device(), crate::nat::NatDevice::Gpu);
+        }
+    }
+
+    #[test]
+    fn a_gpu_model_method_is_an_error_up_front_exactly_when_there_is_no_gpu() {
+        match (crate::nat::gpu_status(), annotator("anarcii_antibody:gpu")) {
+            (Ok(()), Ok(_)) => {}
+            (Err(_), Err(Error::DeviceUnavailable { method, .. })) => {
+                assert_eq!(method, Method::AnarciiAntibodyGpu);
+            }
+            (status, built) => panic!("GPU status {status:?}, building gave {:?}", built.err()),
+        }
+    }
+
+    #[test]
+    fn a_polars_expression_refuses_every_gpu_model_method() {
+        let plain = annotator("anarcii_antibody").unwrap().for_polars().unwrap();
+        assert_eq!(plain.method, Method::AnarciiAntibody);
+        // Built by hand, so the check does not depend on this machine having a GPU
+        let mut gpu = annotator("anarcii_antibody").unwrap();
+        gpu.method = Method::AnarciiAntibodyGpu;
+        let error = gpu.for_polars().err().expect("an error");
+        assert_eq!(error.kind(), "device_unavailable");
+        let message = error.to_string();
+        assert!(message.contains("anarcii_antibody:gpu"), "{message}");
+        assert!(message.contains("Polars"), "{message}");
     }
 
     #[test]

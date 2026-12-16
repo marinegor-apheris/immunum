@@ -32,6 +32,8 @@ with_model = Annotator(chains=["ig"], scheme="imgt", method="anarcii_antibody")
   runs on the GPU from plain Python when the build has a GPU backend (CUDA, Metal, ROCm or Vulkan) and one is present,
   and on the CPU otherwise and inside Polars expressions; `"nat:cpu"` and `"nat:gpu"` pin the device, and `"nat:gpu"`
   raises `immunum.Error` (kind `device_unavailable`) up front when there is no GPU.
+  Add `:gpu` to an `"anarcii_*"` or `"burn_*"` name (`"anarcii_antibody:gpu"`) to run that model on the GPU; see
+  [The ANARCII method](anarcii.md#on-the-gpu).
 
 ## Numbering
 
@@ -50,6 +52,19 @@ print(result.numbering["1"])  # Q
 print(result.numbering["111A"])  # K: insertions carry a letter, so positions are strings
 print(result.query_start, result.query_end)  # 0 121: the numbered residues, 0-based inclusive
 ```
+
+## Many sequences
+
+`number_many` numbers a list and returns one result per sequence, in order. A sequence that can't be numbered gets a
+result with `error` set, as with `number`; the call itself doesn't raise for it:
+
+```python
+results = annotator.number_many([heavy, kappa, "not a sequence"])
+print([r.chain for r in results])  # ['H', 'K', None]
+```
+
+With the ANARCII models the sequences are decoded together in padded batches, which is what makes
+[the GPU](anarcii.md#on-the-gpu) worthwhile.
 
 ## Segmentation
 

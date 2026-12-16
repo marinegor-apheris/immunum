@@ -172,6 +172,31 @@ from the command line. To number many sequences in parallel, use the Polars expr
 Polars runs one numbering per worker thread of its own thread pool, and nothing else decides
 the parallelism.
 
+## On the GPU
+
+Add `:gpu` to the name of an `anarcii_*` or `burn_*` method (`"anarcii_antibody:gpu"`, `"burn_vnar:gpu"`) to run its
+model on the GPU: the first of CUDA, Metal, ROCm and Vulkan that the build has (the Python package is built with
+Metal). It is never chosen automatically; without the suffix the models run on the CPU. Without a GPU backend or a GPU
+the `Annotator` raises `immunum.Error` with kind `device_unavailable` when it is built, before any sequence is
+numbered. A Polars expression raises the same error for a `:gpu` method: its rows already run in parallel on the
+cores, where a GPU does not help.
+
+A GPU is slow for one sequence at a time (every decoding step launches many small kernels) and fast for many together,
+so number a list with `Annotator.number_many`:
+
+```python
+annotator = Annotator(chains=["ig"], scheme="imgt", method="anarcii_antibody:gpu")
+results = annotator.number_many(sequences)
+```
+
+`number_many` sorts the sequences by length, pads each batch (up to 256 on the GPU, 16 on the CPU) to its longest
+sequence and hides the padding from the attention, so every sequence gets the numbering it gets alone. The confidence
+can differ in the last digits, as the GPU adds floats in another order.
+
+Measured on an Apple GPU (Metal), `anarcii_antibody`, one heavy chain at a time versus a list: 110 ms per sequence
+with `number` on the GPU, 9 ms in a list of 16, 5 ms in 64 and 3.5 ms in 256, against 12 ms per sequence for `number` on
+the CPU and 6 ms with `number_many` on the CPU. Timings on a shared machine are noisy.
+
 ## Speed
 
 On one core of an ARM64 machine (6 cores available to the process for the Polars rows), in an

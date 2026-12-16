@@ -149,6 +149,26 @@ impl Annotator {
         numbering_dict(py, sequence, self.number(sequence))
     }
 
+    /// One `number` result per sequence, in order: what `number` returns for each, an error
+    /// result for a sequence that can't be numbered. The ANARCII models decode the sequences
+    /// together, which is what the `:gpu` methods are for.
+    #[pyo3(signature = (sequences), name = "number_many")]
+    pub fn _number_many<'py>(
+        &self,
+        py: Python<'py>,
+        sequences: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
+        // The models run for a while without touching Python
+        let results = py.allow_threads(|| self.number_many(&refs));
+        let dicts = sequences
+            .iter()
+            .zip(results)
+            .map(|(sequence, result)| numbering_dict(py, sequence, result))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new(py, dicts)
+    }
+
     /// One `number` result per domain, or a single error result when `sequence` is invalid
     #[pyo3(signature = (sequence), name = "number_domains")]
     pub fn _number_domains<'py>(
