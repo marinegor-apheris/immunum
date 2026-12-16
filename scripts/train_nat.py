@@ -2559,14 +2559,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-residues",
         type=int,
-        default=MAX_RESIDUES,
+        default=512,
         help=f"the context cap: longest sequence trained on and the learned position table "
-        f"(max + 10 rows; default {MAX_RESIDUES}). A larger value than the --init checkpoint's "
+        f"(max + 10 rows; default 512; the teacher labels at most 200 residues, so longer rows "
+        f"come from the neighbour augmentation). A larger value than the --init checkpoint's "
         "grows the table: the new rows start from the mean of the trained rows plus noise",
     )
     parser.add_argument(
         "--length-buckets",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="group batches by length (shuffled), so long contexts do not make every batch "
         "pay the longest row's quadratic attention",
     )
