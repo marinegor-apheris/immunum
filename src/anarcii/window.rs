@@ -24,11 +24,11 @@ use crate::nat::NatDevice;
 
 /// One match of the package's pattern.
 #[derive(Debug, PartialEq)]
-struct Match {
+pub(crate) struct Match {
     /// The slice the match asks for: up to 40 residues before the pattern and 160 from it
-    slice: Range<usize>,
+    pub(crate) slice: Range<usize>,
     /// The `C...W...C` stretch the window model scores
-    stretch: Range<usize>,
+    pub(crate) stretch: Range<usize>,
 }
 
 /// The end of the `C...W...` part of the pattern at `c` (the residue before the second cysteine),
@@ -55,7 +55,7 @@ fn pattern_at(residues: &[u8], c: usize) -> Option<usize> {
 /// Every match of the pattern, as the package's `finditer` finds them: scanning left to right, up
 /// to 40 residues are taken before the pattern (as many as fit, fewer when the pattern is nearer),
 /// and the scan goes on from just before the second cysteine, so matches may overlap.
-fn matches(residues: &[u8]) -> Vec<Match> {
+pub(crate) fn matches(residues: &[u8]) -> Vec<Match> {
     let n = residues.len();
     let mut found = Vec::new();
     let mut position = 0;
@@ -89,10 +89,10 @@ fn first_above(scores: &[f32], threshold: f32) -> Option<usize> {
 
 /// The package's choice among scored windows: the first over 25, else over 15 (an index 0 over 25
 /// falls to the second test, which gives 0 again), else the best when `fallback`.
-fn pick(scores: &[f32], fallback: bool) -> Option<usize> {
-    let mut chosen = first_above(scores, 25.0);
+pub(crate) fn pick(scores: &[f32], thresholds: Thresholds, fallback: bool) -> Option<usize> {
+    let mut chosen = first_above(scores, thresholds.high);
     if matches!(chosen, None | Some(0)) {
-        chosen = first_above(scores, 15.0);
+        chosen = first_above(scores, thresholds.low);
     }
     if chosen.is_some() {
         return chosen;
@@ -109,8 +109,23 @@ fn pick(scores: &[f32], fallback: bool) -> Option<usize> {
     Some(best)
 }
 
-/// The slice of `sequence` (longer than the model's context) the package would number.
-pub(crate) fn slice_of(sequence: &str, kind: ModelKind, on: NatDevice) -> Range<usize> {
+/// The two scores the choice of a window turns on: the first window over `high` wins, else the first
+/// over `low`. The package's are 25 and 15, on the scale of its model's logits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Thresholds {
+    pub(crate) high: f32,
+    pub(crate) low: f32,
+}
+
+/// The slice of `sequence` (longer than the model's context) the package would number, with a
+/// window model that scores each of the strings it is given: the candidates' `C...W...C` stretches
+/// first, then (without a pattern match, or without a score over `thresholds.low`) the 90-residue
+/// windows every 3 residues.
+pub(crate) fn slice_by(
+    sequence: &str,
+    thresholds: Thresholds,
+    score: impl Fn(&[&str]) -> Vec<f32>,
+) -> Range<usize> {
     let residues = sequence.as_bytes();
     let candidates = matches(residues);
     if !candidates.is_empty() {
@@ -118,8 +133,8 @@ pub(crate) fn slice_of(sequence: &str, kind: ModelKind, on: NatDevice) -> Range<
             .iter()
             .map(|m| &sequence[m.stretch.clone()])
             .collect();
-        let scores = first_step_tops(&stretches, kind, on);
-        if let Some(winner) = pick(&scores, false) {
+        let scores = score(&stretches);
+        if let Some(winner) = pick(&scores, thresholds, false) {
             return candidates[winner].slice.clone();
         }
     }
@@ -129,16 +144,34 @@ pub(crate) fn slice_of(sequence: &str, kind: ModelKind, on: NatDevice) -> Range<
     let windows: Vec<&str> = (0..count)
         .map(|x| &sequence[jump * x..jump * x + size])
         .collect();
-    let scores = first_step_tops(&windows, kind, on);
-    let best = pick(&scores, true).unwrap_or(0);
+    let scores = score(&windows);
+    let best = pick(&scores, thresholds, true).unwrap_or(0);
     let start = (best * jump).saturating_sub(40);
     let end = (best * jump + 160).min(residues.len());
     start..end.min(start + MAX_SEQUENCE_LENGTH)
 }
 
+/// The slice of `sequence` (longer than the model's context) the package would number, scored by
+/// the ANARCII model of `kind` itself.
+pub(crate) fn slice_of(sequence: &str, kind: ModelKind, on: NatDevice) -> Range<usize> {
+    slice_by(
+        sequence,
+        Thresholds {
+            high: 25.0,
+            low: 15.0,
+        },
+        |strings| first_step_tops(strings, kind, on),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PACKAGE: Thresholds = Thresholds {
+        high: 25.0,
+        low: 15.0,
+    };
 
     #[test]
     fn the_pattern_takes_up_to_40_residues_before_and_160_from_the_cysteine() {
@@ -166,9 +199,9 @@ mod tests {
 
     #[test]
     fn picks_follow_the_packages_thresholds() {
-        assert_eq!(pick(&[10.0, 30.0, 20.0], false), Some(1));
-        assert_eq!(pick(&[10.0, 16.0, 20.0], false), Some(1));
-        assert_eq!(pick(&[1.0, 5.0, 2.0], false), None);
-        assert_eq!(pick(&[1.0, 5.0, 2.0], true), Some(1));
+        assert_eq!(pick(&[10.0, 30.0, 20.0], PACKAGE, false), Some(1));
+        assert_eq!(pick(&[10.0, 16.0, 20.0], PACKAGE, false), Some(1));
+        assert_eq!(pick(&[1.0, 5.0, 2.0], PACKAGE, false), None);
+        assert_eq!(pick(&[1.0, 5.0, 2.0], PACKAGE, true), Some(1));
     }
 }

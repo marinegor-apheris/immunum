@@ -1,12 +1,6 @@
 //! High-level API for sequence annotation and chain detection
 use std::cell::RefCell;
 
-/// The sizes of the windows `nat` numbers a long sequence in
-#[cfg(feature = "anarcii")]
-const NAT_WINDOWS: [usize; 3] = [128, 192, 256];
-/// How far apart the windows of each size start
-#[cfg(feature = "anarcii")]
-const NAT_STRIDE: usize = 32;
 use std::ops::Range;
 
 use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
@@ -285,7 +279,11 @@ impl Annotator {
         self.method
     }
 
-    /// Number a sequence with this annotator's [`Method`] and apply the numbering scheme
+    /// Number a sequence with this annotator's [`Method`] and apply the numbering scheme.
+    ///
+    /// The model methods (`nat*`, `anarcii_*`, `burn_*`) read at most 200 residues, as the ANARCII package does: a longer
+    /// sequence is cut to one slice, chosen by the package's rule, the slice is numbered, and the result's span is
+    /// the domain's place in the whole sequence.
     pub fn number(&self, sequence: &str) -> Result<NumberingResult, SequenceError> {
         validate_sequence(sequence)?;
         Ok(self.best_domain(sequence)?.numbered_as(self.scheme))
@@ -330,34 +328,38 @@ impl Annotator {
         }
     }
 
-    /// [`number_batch`](Self::number_batch) for the `nat` models: the sequences that fit the
-    /// model run together in padded batches, then each gets the steps `number` takes.
+    /// [`number_batch`](Self::number_batch) for the `nat` models: a sequence longer than the
+    /// ANARCII package's 200 residues is cut to one slice as [`number`](Self::number) cuts it, the
+    /// slices and the shorter sequences run together in padded batches, then each gets the steps
+    /// `number` takes.
     #[cfg(feature = "anarcii")]
     fn number_many_nat(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
         let mut results: Vec<Option<Result<NumberingResult, SequenceError>>> =
             (0..sequences.len()).map(|_| None).collect();
-        let maximum = crate::nat::max_residues();
         let mut runnable = Vec::new();
         for (index, sequence) in sequences.iter().enumerate() {
             if let Err(error) = validate_sequence(sequence) {
                 results[index] = Some(Err(error));
-            } else if sequence.len() > maximum {
-                results[index] = Some(Err(SequenceError::SequenceTooLong {
-                    length: sequence.len(),
-                    maximum,
-                }));
             } else {
                 runnable.push(index);
             }
         }
-        let residues: Vec<&str> = runnable.iter().map(|&index| sequences[index]).collect();
+        let parts: Vec<Range<usize>> = runnable
+            .iter()
+            .map(|&index| self.sliced(sequences[index], 0..sequences[index].len()))
+            .collect();
+        let residues: Vec<&str> = runnable
+            .iter()
+            .zip(&parts)
+            .map(|(&index, part)| &sequences[index][part.clone()])
+            .collect();
         let options = crate::nat::NatOptions {
             allowed_chains: self.chains.clone(),
             allowed_species: None,
             device: self.method.model_device(),
         };
         let numberings = crate::nat::align_many(&residues, &options);
-        for (&index, numbering) in runnable.iter().zip(numberings) {
+        for ((&index, part), numbering) in runnable.iter().zip(parts).zip(numberings) {
             let sequence = sequences[index];
             results[index] = Some(
                 numbering
@@ -365,9 +367,7 @@ impl Annotator {
                         score: failure.score,
                         reason: failure.reason,
                     })
-                    .and_then(|numbered| {
-                        self.model_domain_from(sequence, 0..sequence.len(), numbered.inner)
-                    })
+                    .and_then(|numbered| self.model_domain_from(sequence, part, numbered.inner))
                     .and_then(|domain| {
                         if domain.confidence < self.min_confidence {
                             Err(SequenceError::LowConfidence {
@@ -393,7 +393,7 @@ impl Annotator {
         &self,
         sequences: &[&str],
     ) -> Vec<Result<NumberingResult, SequenceError>> {
-        use crate::anarcii::{align_many, number_many, window, MAX_SEQUENCE_LENGTH};
+        use crate::anarcii::{align_many, number_many};
 
         let method = self.method;
         let kind = method
@@ -413,14 +413,7 @@ impl Annotator {
         // A sequence longer than the context is cut to one slice, as `number` does
         let parts: Vec<Range<usize>> = runnable
             .iter()
-            .map(|&index| {
-                let sequence = sequences[index];
-                if sequence.len() > MAX_SEQUENCE_LENGTH {
-                    window::slice_of(sequence, kind, method.model_device())
-                } else {
-                    0..sequence.len()
-                }
-            })
+            .map(|&index| self.sliced(sequences[index], 0..sequences[index].len()))
             .collect();
         let residues: Vec<&str> = runnable
             .iter()
@@ -510,15 +503,17 @@ impl Annotator {
     /// [`MIN_SEQUENCE_LENGTH`] or its best alignment falls below the minimum confidence. A domain
     /// shorter than [`MIN_SEQUENCE_LENGTH`] is not reported, but the residues around it are searched.
     ///
+    /// With a model method, a part longer than the 200 residues of the ANARCII package's context is cut to one
+    /// slice before it is numbered (see [`Annotator::number`]), so the domain found in a long part is the one in
+    /// its slice, and the residues on both sides of it, the rest of the part included, are searched in turn: a
+    /// long multi-domain sequence gives every domain the search can reach.
+    ///
     /// When there is no domain, the error says why, from the best alignment of the whole sequence:
     /// [`SequenceError::LowConfidence`] when it falls below the minimum confidence, as
     /// [`Annotator::number`] reports it, or [`SequenceError::DomainTooShort`] when it is confident but
     /// too short and the residues around it hold no domain either.
     pub fn domains(&self, sequence: &str) -> Result<Vec<Domain>, SequenceError> {
         validate_sequence(sequence)?;
-        if let Some(window) = self.window_for(sequence) {
-            return self.windowed_domains(sequence, window);
-        }
         let best = self.best_domain(sequence)?;
         let best_length = best.query_end + 1 - best.query_start;
         let mut domains = self.search_part(sequence, best, 0..sequence.len(), self.min_confidence);
@@ -569,151 +564,6 @@ impl Annotator {
         domains
     }
 
-    // The window the `nat` model reads `sequence` in, when the sequence is longer than one pass
-    #[cfg(feature = "anarcii")]
-    fn window_for(&self, sequence: &str) -> Option<usize> {
-        let window = self.windows()?.into_iter().max().unwrap_or(0);
-        (sequence.len() > window).then_some(window)
-    }
-
-    // The window sizes this method's model reads a long sequence in; none for alignment
-    #[cfg(feature = "anarcii")]
-    fn windows(&self) -> Option<[usize; 3]> {
-        match self.method {
-            Method::Alignment => None,
-            method if method.is_nat() => Some(NAT_WINDOWS),
-            // The ANARCII models cut a long sequence to one slice instead (`anarcii::window`)
-            _ => None,
-        }
-    }
-
-    #[cfg(not(feature = "anarcii"))]
-    fn window_for(&self, _sequence: &str) -> Option<usize> {
-        None
-    }
-
-    /// The domains of a sequence longer than the model's context: windows of `window` residues
-    /// overlapping by half are numbered on their own (each by the search of [`Annotator::domains`]),
-    /// the domains a window numbered completely are kept, and of the overlapping ones the most
-    /// confident wins, so the result is non-overlapping and ordered by position.
-    ///
-    /// A domain touching the edge of a window the sequence goes on past may be cut by it, so only the
-    /// window that holds it away from its edges can report it: the window stride is half a window, so
-    /// a domain up to half a window long is complete in at least one window.
-    fn windowed_domains(
-        &self,
-        sequence: &str,
-        window: usize,
-    ) -> Result<Vec<Domain>, SequenceError> {
-        // Windows of every size, starting every NAT_STRIDE residues, the last of each size flush with
-        // the end of the sequence: a domain up to a window less a stride is whole in some window, and
-        // the best-supported reading across the windows wins below.
-        let mut parts: Vec<Range<usize>> = Vec::new();
-        for size in self.windows().unwrap_or(NAT_WINDOWS) {
-            let size = size.min(sequence.len());
-            let mut start = 0;
-            loop {
-                parts.push(start..start + size);
-                if start + size >= sequence.len() {
-                    break;
-                }
-                start = (start + NAT_STRIDE).min(sequence.len() - size);
-            }
-        }
-        let mut candidates = Vec::new();
-        let mut first_error = None;
-        for part in parts {
-            match self.aligned_domain(sequence, part.clone()) {
-                Ok(best) => {
-                    // A window's best reading may be a fragment cut by its edge, below the minimum
-                    // confidence, with a complete domain beside it: the sides are searched anyway.
-                    if best.confidence < self.min_confidence {
-                        first_error.get_or_insert(SequenceError::LowConfidence {
-                            confidence: best.confidence,
-                            threshold: self.min_confidence,
-                        });
-                    }
-                    for domain in self.search_part(sequence, best, part.clone(), 0.0) {
-                        let cut_left = part.start > 0 && domain.query_start == part.start;
-                        let cut_right =
-                            part.end < sequence.len() && domain.query_end + 1 == part.end;
-                        if !cut_left && !cut_right {
-                            candidates.push(domain);
-                        }
-                    }
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        // Which of the overlapping readings the sequence is numbered by is the model's call, not
-        // the annotator's confidence: that scores a numbering against the chain's consensus, which
-        // a domain unlike it (a VNAR) fails whole while a fragment of it passes. A reading is
-        // supported by the model's score times the residues it numbers, so a complete domain beats
-        // the fragments of it, and the set of non-overlapping readings with the most support is
-        // kept (weighted interval scheduling). The confidence is applied to what was kept, below.
-        let support = |domain: &Domain| {
-            domain.model_score.max(0.0) * (domain.query_end + 1 - domain.query_start) as f32
-        };
-        candidates.sort_by_key(|domain| (domain.query_end, domain.query_start));
-        // best[i]: the most support among the first i candidates; before[i]: how many of them
-        // end before candidate i starts
-        let mut best = vec![0.0f32; candidates.len() + 1];
-        let mut before = Vec::with_capacity(candidates.len());
-        for (i, domain) in candidates.iter().enumerate() {
-            let count =
-                candidates[..i].partition_point(|other| other.query_end < domain.query_start);
-            before.push(count);
-            best[i + 1] = best[i].max(best[count] + support(domain));
-        }
-        let mut kept: Vec<Domain> = Vec::new();
-        let mut i = candidates.len();
-        while i > 0 {
-            if best[i] > best[i - 1] {
-                kept.push(candidates[i - 1].clone());
-                i = before[i - 1];
-            } else {
-                i -= 1;
-            }
-        }
-        // A window holding a cut fragment beside a whole domain can read them as one muddle, and so
-        // miss the whole one: the gaps between the domains kept are numbered on their own, as the
-        // residues around a domain are in a sequence of one context.
-        loop {
-            kept.sort_by_key(|domain| domain.query_start);
-            let mut edges = vec![0];
-            for domain in &kept {
-                edges.extend([domain.query_start, domain.query_end + 1]);
-            }
-            edges.push(sequence.len());
-            let before = kept.len();
-            for gap in edges.chunks(2).map(|pair| pair[0]..pair[1]) {
-                if gap.len() >= MIN_SEQUENCE_LENGTH && gap.len() <= window {
-                    if let Ok(best) = self.aligned_domain(sequence, gap.clone()) {
-                        kept.extend(self.search_part(sequence, best, gap, 0.0));
-                    }
-                }
-            }
-            if kept.len() == before {
-                break;
-            }
-        }
-        // Only now the annotator's confidence: a reading it doesn't accept is no domain
-        kept.retain(|domain| domain.confidence >= self.min_confidence);
-        if kept.is_empty() {
-            return Err(first_error.unwrap_or(SequenceError::DomainTooShort {
-                length: 0,
-                minimum: MIN_SEQUENCE_LENGTH,
-            }));
-        }
-        kept.sort_by_key(|domain| domain.query_start);
-        for i in 1..kept.len() {
-            kept[i - 1].tail_limit = kept[i].query_start;
-        }
-        Ok(kept)
-    }
-
     fn best_domain(&self, sequence: &str) -> Result<Domain, SequenceError> {
         let domain = self.aligned_domain(sequence, 0..sequence.len())?;
         if domain.confidence < self.min_confidence {
@@ -755,21 +605,9 @@ impl Annotator {
         part: Range<usize>,
         method: Method,
     ) -> Result<Domain, SequenceError> {
-        // A sequence longer than the ANARCII models' context is cut to one slice, the way the
-        // package does (see `anarcii::window`), and the slice numbered
-        let part = if !method.is_nat() && part.len() > crate::anarcii::MAX_SEQUENCE_LENGTH {
-            let kind = method
-                .model_kind()
-                .expect("every model method has a checkpoint");
-            let slice = crate::anarcii::window::slice_of(
-                &sequence[part.clone()],
-                kind,
-                method.model_device(),
-            );
-            part.start + slice.start..part.start + slice.end
-        } else {
-            part
-        };
+        // A sequence longer than the models' context is cut to one slice, the way the ANARCII
+        // package does (see `anarcii::window` and `nat::window`), and the slice numbered
+        let part = self.sliced(sequence, part);
         let residues = &sequence[part.clone()];
         let maximum = if method.is_nat() {
             crate::nat::max_residues()
@@ -826,6 +664,26 @@ impl Annotator {
         self.model_domain_from(sequence, part, numbering)
     }
 
+    // The part of `sequence[part]` the model numbers: all of it when it fits the context the ANARCII
+    // package reads (200 residues), else the one slice the package's rule chooses
+    #[cfg(feature = "anarcii")]
+    fn sliced(&self, sequence: &str, part: Range<usize>) -> Range<usize> {
+        if part.len() <= crate::anarcii::MAX_SEQUENCE_LENGTH {
+            return part;
+        }
+        let text = &sequence[part.clone()];
+        let slice = if self.method.is_nat() {
+            crate::nat::window::slice_of(text, self.method.model_device())
+        } else {
+            let kind = self
+                .method
+                .model_kind()
+                .expect("every model method has a checkpoint");
+            crate::anarcii::window::slice_of(text, kind, self.method.model_device())
+        };
+        part.start + slice.start..part.start + slice.end
+    }
+
     // The domain a model's `numbering` of `sequence[part]` makes: the chain the annotator was
     // built with, and the model's confidence, as `model_domain` and `number_many` both give it
     #[cfg(feature = "anarcii")]
@@ -872,8 +730,7 @@ impl Annotator {
             part.start + numbering.query_end,
             numbering.states,
             sequence.len(),
-        )
-        .with_model_score(numbering.score))
+        ))
     }
 
     // Only a deserialized annotator from a build with the feature can get here
@@ -919,9 +776,6 @@ impl Annotator {
 pub struct Domain {
     chain: Chain,
     confidence: f32,
-    // The model's own score of the numbering (the mean top logit; 0 for an alignment): what the
-    // windowed search ranks readings by, before `confidence` is applied
-    model_score: f32,
     query_start: usize,
     query_end: usize,
     cons_start: usize,
@@ -944,7 +798,6 @@ impl Domain {
         Self {
             chain,
             confidence,
-            model_score: 0.0,
             query_start: offset + alignment.query_start,
             query_end: offset + alignment.query_end,
             cons_start: alignment.cons_start as usize,
@@ -976,7 +829,6 @@ impl Domain {
         Self {
             chain,
             confidence,
-            model_score: 0.0,
             query_start,
             query_end,
             cons_start,
@@ -984,12 +836,6 @@ impl Domain {
             states,
             tail_limit,
         }
-    }
-
-    #[cfg_attr(not(feature = "anarcii"), allow(dead_code))]
-    pub(crate) fn with_model_score(mut self, model_score: f32) -> Self {
-        self.model_score = model_score;
-        self
     }
 
     pub fn chain(&self) -> Chain {
@@ -1387,8 +1233,38 @@ mod tests {
         );
     }
 
-    // A sequence longer than the model's context is numbered in overlapping windows, and the
-    // domains each window numbered whole are returned once, in order.
+    // A sequence longer than the 200 residues the model is given is cut to one slice, the domain
+    // numbered, and the residues on each side of it searched the same way: every domain is found
+    // once, in order, however long the sequence.
+    #[cfg(feature = "anarcii")]
+    #[test]
+    fn nat_numbers_a_long_sequence_by_one_slice_whatever_its_length() {
+        let annotator =
+            Annotator::with_method(ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::NatCpu)
+                .unwrap();
+        for sequence in [
+            format!("{FULL_IGH}{KAPPA_CONSTANT}"),
+            format!("{KAPPA}{LINKER}{FULL_IGH}{LINKER}{KAPPA}").repeat(4),
+        ] {
+            assert!(sequence.len() > 200);
+            let result = annotator.number(&sequence).unwrap();
+            assert!(result.query_end < sequence.len());
+            assert_eq!(
+                result.positions.len(),
+                result.query_end + 1 - result.query_start
+            );
+            let batch = annotator.number_batch(&[sequence.as_str()]);
+            assert_eq!(batch[0].as_ref().unwrap().query_start, result.query_start);
+            assert_eq!(batch[0].as_ref().unwrap().query_end, result.query_end);
+        }
+        // A sequence of up to 200 residues is numbered whole: the span is the one of the domain
+        let alone = annotator.number(FULL_IGH).unwrap();
+        assert_eq!(
+            (alone.query_start, alone.query_end),
+            (0, FULL_IGH.len() - 1)
+        );
+    }
+
     #[cfg(feature = "anarcii")]
     #[test]
     fn nat_finds_every_domain_of_a_sequence_longer_than_its_context() {

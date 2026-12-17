@@ -27,7 +27,8 @@ use crate::nat::weights;
 use crate::nat::weights::{max_residues, NatDevice};
 use crate::nat::{
     chain_id, chain_of_id, Chain, NatNumbering, NatOptions, Species, CHAIN_LETTERS, CHAIN_SLOT,
-    EOS, INSERTION, LAST_CHAIN_LETTER, OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES, SPECIES_SLOT,
+    EOS, INSERTION, LAST_CHAIN_LETTER, LAST_POSITION, OUTPUT_VOCAB, POSITIONS, SKIP, SPECIES_NAMES,
+    SPECIES_SLOT,
 };
 
 /// The cost, in log-probability units, of the DP's SKIP transition once a position has
@@ -315,54 +316,103 @@ pub(crate) fn align_many(
             todo.push(index);
         }
     }
-    if !todo.is_empty() {
-        let on = options.device;
-        let device = weights::device_of(on);
-        let model = weights::model(on);
-        // Stable, so equal lengths keep their order
-        todo.sort_by_key(|&index| sequences[index].len());
-        for chunk in todo.chunks(MAX_BATCH) {
-            let sources: Vec<Vec<u16>> = chunk
-                .iter()
-                .map(|&index| encode(sequences[index]))
-                .collect();
-            // Each row: `[<SOS>, residues, <EOS>, chain slot, species slot]`, its slots after
-            // its own `<EOS>`
-            let inputs: Vec<Vec<u16>> = sources
-                .iter()
-                .map(|src| {
-                    let mut input = src.clone();
-                    input.push(CHAIN_SLOT);
-                    input.push(SPECIES_SLOT);
-                    input
-                })
-                .collect();
-            let longest = inputs
-                .iter()
-                .map(Vec::len)
-                .max()
-                .expect("a batch is never empty");
-            let (rows, width) = match on {
-                NatDevice::Cpu => (inputs.len(), longest),
-                NatDevice::Gpu => (
-                    inputs.len().next_power_of_two(),
-                    longest
-                        .next_multiple_of(8)
-                        .min(weights::position_rows().max(longest)),
-                ),
-            };
-            let logits = model.logits_batch(&inputs, rows, width, &device);
-            let stride = width * OUTPUT_VOCAB;
-            for (row, (&index, src)) in chunk.iter().zip(&sources).enumerate() {
-                let own = &logits[row * stride..row * stride + (src.len() + 2) * OUTPUT_VOCAB];
-                results[index] = Some(number_from_logits(src, own, options));
-            }
-        }
-    }
+    let picked: Vec<&str> = todo.iter().map(|&index| sequences[index]).collect();
+    forward_many(&picked, options.device, |row, src, own| {
+        results[todo[row]] = Some(number_from_logits(src, own, options));
+    });
     results
         .into_iter()
         .map(|result| result.expect("every sequence has a result"))
         .collect()
+}
+
+/// Run the forward pass over `sequences` in padded batches and hand `each` the model's rows for
+/// each: its index in `sequences`, the encoded sequence (`<SOS>`, residues, `<EOS>`) and the logits
+/// of that sequence and its two slots, `[(src.len() + 2) * OUTPUT_VOCAB]`.
+///
+/// The sequences run sorted by length, in batches of at most [`MAX_BATCH`], each padded with
+/// `<PAD>` to one width (the key padding masked in the encoder) and run as one forward pass whose
+/// logits come back in one read. On the GPU the width rounds up to a multiple of 8 and the rows to
+/// a power of two, so the backend sees few distinct shapes. Every sequence must fit the model's
+/// context.
+fn forward_many(sequences: &[&str], on: NatDevice, mut each: impl FnMut(usize, &[u16], &[f32])) {
+    if sequences.is_empty() {
+        return;
+    }
+    let device = weights::device_of(on);
+    let model = weights::model(on);
+    let mut order: Vec<usize> = (0..sequences.len()).collect();
+    // Stable, so equal lengths keep their order
+    order.sort_by_key(|&index| sequences[index].len());
+    for chunk in order.chunks(MAX_BATCH) {
+        let sources: Vec<Vec<u16>> = chunk
+            .iter()
+            .map(|&index| encode(sequences[index]))
+            .collect();
+        // Each row: `[<SOS>, residues, <EOS>, chain slot, species slot]`, its slots after
+        // its own `<EOS>`
+        let inputs: Vec<Vec<u16>> = sources
+            .iter()
+            .map(|src| {
+                let mut input = src.clone();
+                input.push(CHAIN_SLOT);
+                input.push(SPECIES_SLOT);
+                input
+            })
+            .collect();
+        let longest = inputs
+            .iter()
+            .map(Vec::len)
+            .max()
+            .expect("a batch is never empty");
+        let (rows, width) = match on {
+            NatDevice::Cpu => (inputs.len(), longest),
+            NatDevice::Gpu => (
+                inputs.len().next_power_of_two(),
+                longest
+                    .next_multiple_of(8)
+                    .min(weights::position_rows().max(longest)),
+            ),
+        };
+        let logits = model.logits_batch(&inputs, rows, width, &device);
+        let stride = width * OUTPUT_VOCAB;
+        for (row, (&index, src)) in chunk.iter().zip(&sources).enumerate() {
+            each(
+                index,
+                src,
+                &logits[row * stride..row * stride + (src.len() + 2) * OUTPUT_VOCAB],
+            );
+        }
+    }
+}
+
+/// How well each of `sequences` reads as a variable domain to the single-pass model: the mean,
+/// over its residues, of the largest logit among the IMGT position labels (the skip, insertion,
+/// chain and species labels left out). The numbering's own score is the mean of the largest logit
+/// over every label; leaving the skip label out keeps a stretch the model would only skip over
+/// from scoring as well as one it numbers confidently. Used by [`window`](crate::nat::window) to
+/// choose the slice of a long sequence, which the ANARCII package does with its first decoder
+/// step.
+///
+/// On the data the thresholds were calibrated on (see `nat::window`), the Cys...Trp...Cys stretches
+/// of the validation fixtures score 5.3 to 8.2, those of constant domains and of random sequences
+/// 2.3 to 5.2.
+pub(crate) fn window_scores(sequences: &[&str], on: NatDevice) -> Vec<f32> {
+    let mut scores = vec![0.0f32; sequences.len()];
+    forward_many(sequences, on, |index, src, logits| {
+        let residues = src.len() - 2;
+        let total: f32 = (1..=residues)
+            .map(|position| {
+                logits[position * OUTPUT_VOCAB..(position + 1) * OUTPUT_VOCAB]
+                    [usize::from(POSITIONS)..=usize::from(LAST_POSITION)]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max)
+            })
+            .sum();
+        scores[index] = total / residues.max(1) as f32;
+    });
+    scores
 }
 
 /// Everything after the forward pass: the chain and species calls, the Viterbi read-off and

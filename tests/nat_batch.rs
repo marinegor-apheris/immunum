@@ -168,11 +168,76 @@ fn errors_come_back_per_sequence() {
         results[1].as_ref().err().unwrap().kind(),
         "invalid_sequence"
     );
-    assert_eq!(
-        results[2].as_ref().err().unwrap().kind(),
-        "sequence_too_long"
-    );
+    // A sequence over 200 residues is cut to a slice, never refused for its length; poly-alanine
+    // holds no domain, so it is refused for that
+    let refusal = results[2].as_ref().err().unwrap();
+    assert_ne!(refusal.kind(), "sequence_too_long", "{refusal}");
     assert!(results[3].is_err());
+}
+
+const CH1: &str = "ASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKSC";
+const LINKER: &str = "GGGGSGGGGSGGGGS";
+
+/// Constructs of one to several domains, from 200 to over 700 residues
+fn long_constructs() -> Vec<String> {
+    let heavy = validation_sequences("ab_H_imgt.csv", 400);
+    let kappa = validation_sequences("ab_K_imgt.csv", 300);
+    let nar = validation_sequences("vnar_imgt.csv", 3);
+    let mut constructs = Vec::new();
+    for (h, k) in heavy.iter().zip(&kappa) {
+        constructs.push(format!("{h}{CH1}"));
+        constructs.push(format!("{h}{LINKER}{k}"));
+        constructs.push(format!("{LINKER}{CH1}{h}{CH1}{LINKER}{k}"));
+        constructs.push(format!("{h}{LINKER}{k}{LINKER}{h}{LINKER}{k}{LINKER}{h}"));
+    }
+    constructs.extend(nar.iter().map(|n| format!("{n}{CH1}")));
+    constructs
+}
+
+#[test]
+fn a_long_sequence_is_cut_to_one_slice_and_numbered_like_alone() {
+    let constructs = long_constructs();
+    assert!(constructs.iter().any(|c| c.len() > 512));
+    assert!(constructs.iter().all(|c| c.len() > 200));
+    for method in [Method::NatCpu, Method::Nat] {
+        let annotator = annotator(method, &ALL);
+        check_batch(&annotator, method.name(), &constructs);
+        // Every one numbers a domain inside the sequence, with positions covering its span
+        for construct in &constructs {
+            let result = annotator.number(construct).unwrap();
+            assert!(result.query_end < construct.len());
+            assert_eq!(
+                result.positions.len(),
+                result.query_end + 1 - result.query_start
+            );
+            assert!(
+                result.query_end + 1 - result.query_start <= 200,
+                "{construct}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_domain_with_a_long_construct_around_it_keeps_its_span() {
+    let annotator = annotator(Method::NatCpu, &ALL);
+    for h in validation_sequences("ab_H_imgt.csv", 300) {
+        let alone = annotator.number(&h).unwrap();
+        for prefix in [0, 60, 130] {
+            let sequence = format!("{}{h}{CH1}", "G".repeat(prefix));
+            let result = annotator.number(&sequence).unwrap();
+            assert_eq!(result.chain, alone.chain, "{sequence}");
+            // The slice moves nothing but, at most, a residue the glycines make look like the start
+            assert!(
+                result.query_start.abs_diff(alone.query_start + prefix) <= 1,
+                "{sequence}"
+            );
+            assert!(
+                result.query_end.abs_diff(alone.query_end + prefix) <= 1,
+                "{sequence}"
+            );
+        }
+    }
 }
 
 #[test]

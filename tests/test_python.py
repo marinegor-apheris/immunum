@@ -800,6 +800,40 @@ class TestNatDevice:
                 pytest.skip("this build has no model methods")
             assert annotator.number(NAT_HEAVY).chain == "H"
 
+    @pytest.mark.parametrize("method", ["nat", "nat:cpu"])
+    def test_a_long_sequence_is_cut_to_a_slice_and_numbered(self, method):
+        # The package's rule: one slice of at most 200 residues, the span in the whole sequence,
+        # never a refusal for the length (a 700-residue sequence is numbered like a 260-residue one)
+        try:
+            annotator = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method=method)
+        except immunum.Error as error:
+            assert error.kind == "method_unavailable"
+            pytest.skip("this build has no model methods")
+        alone = annotator.number(NAT_HEAVY)
+        for prefix, suffix in [(0, 150), (60, 150), (30, 560)]:
+            sequence = "G" * prefix + NAT_HEAVY + "G" * suffix
+            result = annotator.number(sequence)
+            assert result.error is None, (prefix, suffix, result.error)
+            assert result.chain == alone.chain
+            assert abs(result.query_start - (alone.query_start + prefix)) <= 1
+            assert abs(result.query_end - (alone.query_end + prefix)) <= 1
+
+    def test_a_long_sequence_gives_every_domain_in_polars(self):
+        pl = pytest.importorskip("polars")
+        polars = pytest.importorskip("immunum.polars")
+        sequence = NAT_HEAVY + "GGGGSGGGGSGGGGS" + NAT_HEAVY + "GGGGSGGGGSGGGGS" + NAT_HEAVY
+        assert len(sequence) > 300
+        try:
+            frame = pl.DataFrame({"s": [sequence]}).select(
+                polars.number_domains("s", chains=["ig"], min_confidence=0.0, method="nat").alias("d")
+            )
+        except Exception as error:  # noqa: BLE001
+            pytest.skip(f"this build has no model methods: {error}")
+        domains = [d for d in frame["d"][0] if d["error"] is None]
+        assert len(domains) == 3
+        starts = [d["query_start"] for d in domains]
+        assert all(abs(a - b) <= 1 for a, b in zip(starts, [0, 136, 272]))
+
     def test_an_explicit_gpu_is_an_error_up_front_or_numbers(self):
         annotator = self._gpu_annotator()
         if annotator is None:
