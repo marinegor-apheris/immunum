@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The `nat` method numbers a sequence longer than 256 residues in windows of 160, 200 and 256 residues, each size
+  starting every 32 residues, and keeps the best-supported domains; a domain counts only when one window held it whole.
+  Shorter sequences are read in one pass, as before.
+- Known limitation: `nat` scores its numbering against the chain's consensus, which a VNAR does not resemble, so a VNAR
+  gets confidence 0 and is refused at the default `min_confidence`. Use `min_confidence=0` for VNAR sequences.
 - The ANARCII and `burn_*` models decode sequences in padded batches on the GPU, and the `Annotator` has a batch call,
   `number_many(sequences)`, for the explicit GPU methods only (`nat:gpu`, `anarcii_*:gpu`, `burn_*:gpu`): one result
   per sequence, in order, an error result (not an exception) for a sequence that can't be numbered. Each row's
