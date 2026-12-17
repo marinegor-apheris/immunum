@@ -8,9 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- The `nat` method numbers a sequence longer than 256 residues in windows of 160, 200 and 256 residues, each size
-  starting every 32 residues, and keeps the best-supported domains; a domain counts only when one window held it whole.
-  Shorter sequences are read in one pass, as before.
+- The `nat` method numbers a sequence longer than 200 residues as the ANARCII package does: it cuts the sequence to one
+  slice of at most 200 residues, numbers it, and reports the domain's span in the whole sequence. The slice is chosen
+  by a Cys-5..25-Trp-50..80-Cys pattern (40 residues before the first Cys, 160 from it), its candidates scored by the
+  model, the first over a high score winning, else the first over a low one; with no such candidate, windows of 90
+  residues every 3 residues are scored the same way and the best decides (`anarcii_*` and `burn_*` do the same with
+  their own model's score). The `nat` score is the mean, over a stretch's residues, of the largest IMGT-position
+  logit; the thresholds, 6.5 and 5.25, are calibrated on the validation fixtures against constant domains and random
+  residues. Sequences up to 200 residues are numbered whole, as before. `number` and `number_many` no longer refuse
+  a `nat` sequence over 512 residues. `domains` numbers the slice and then searches the residues on each side of the
+  domain the same way (a side over 200 residues is cut to a slice again), so a long multi-domain sequence still gives
+  every domain it can find, in order; it no longer windows (128, 192 and 256 residues) over every part of the sequence.
 - Known limitation: `nat` scores its numbering against the chain's consensus, which a VNAR does not resemble, so a VNAR
   gets confidence 0 and is refused at the default `min_confidence`. Use `min_confidence=0` for VNAR sequences.
 - The ANARCII and `burn_*` models decode sequences in padded batches on the GPU, and the `Annotator` has a batch call,
