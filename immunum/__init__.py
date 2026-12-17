@@ -88,9 +88,13 @@ class SegmentationResult:
     error_kind: Optional[str]
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
-    letter), ``"low_confidence"`` (no alignment reached ``min_confidence``) or, from
-    ``segment_domains`` only, ``"domain_too_short"`` (the best alignment is confident but
-    too short to be a domain)."""
+    letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
+    the ``"anarcii_*"`` methods, also when the model's own score is below its cut-off; with
+    any method that uses the model, when what it predicted is no numbering), or, from ``segment_domains`` only, ``"domain_too_short"``
+    (the best result is confident but too short to be a domain). With the methods that use
+    the model, ``"sequence_too_long"`` (longer than the 200 residues it reads) and
+    ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
+    possible."""
 
     def as_dict(self) -> dict[str, Optional[str]]:
         """Map each region name to its residues, in sequence order.
@@ -164,9 +168,13 @@ class NumberingResult:
     error_kind: Optional[str]
     """What went wrong, as a stable code, or ``None`` on success: ``"invalid_sequence"``
     (shorter than 30 or longer than 10,000 residues, or holding a character that isn't a
-    letter), ``"low_confidence"`` (no alignment reached ``min_confidence``) or, from
-    ``number_domains`` only, ``"domain_too_short"`` (the best alignment is confident but
-    too short to be a domain)."""
+    letter), ``"low_confidence"`` (the confidence didn't reach ``min_confidence``; with
+    the ``"anarcii_*"`` methods, also when the model's own score is below its cut-off; with
+    any method that uses the model, when what it predicted is no numbering), or, from ``number_domains`` only, ``"domain_too_short"``
+    (the best result is confident but too short to be a domain). With the methods that use
+    the model, ``"sequence_too_long"`` (longer than the 200 residues it reads) and
+    ``"chain_mismatch"`` (the model called a chain that isn't among ``chains``) are also
+    possible."""
 
 
 class Annotator:
@@ -200,17 +208,55 @@ class Annotator:
             Note: only IMGT supports TCR chains. Kabat, Chothia, Martin and AHo are
             restricted to antibody chains (IGH, IGK, IGL).
 
-        min_confidence: Minimum alignment confidence threshold in the range ``[0, 1]``.
-            Sequences scoring below this value get a result with ``error`` set and
-            ``error_kind`` ``"low_confidence"``. Defaults to ``0.5``, which filters
-            non-immunoglobulin sequences while retaining all validated antibody
-            sequences. Pass ``0.0`` to disable filtering.
+        min_confidence: Minimum confidence threshold in the range ``[0, 1]``. Sequences
+            scoring below this value get a result with ``error`` set and ``error_kind``
+            ``"low_confidence"``. Defaults to ``0.5``, which filters non-immunoglobulin
+            sequences while retaining all validated antibody sequences. Pass ``0.0`` to
+            disable filtering.
+
+        method: How sequences are numbered: ``"alignment"`` (the default,
+            Needleman-Wunsch alignment against an immune consensus), the ``"anarcii_*"``
+            methods (an ANARCII sequence-to-sequence model with ANARCII's own rules after
+            it, which refuse a sequence whose score is below the model's cut-off whatever
+            ``min_confidence`` is), or the ``"burn_*"`` methods (the same models used only
+            to align the sequence, after which ``min_confidence`` alone judges the score).
+            Each family has an antibody, TCR and VNAR model, each in accuracy and speed
+            variants where ANARCII ships one: ``"anarcii_antibody"``,
+            ``"anarcii_antibody_speed"``, ``"anarcii_tcr"``, ``"anarcii_tcr_speed"``,
+            ``"anarcii_vnar"`` and the ``"burn_*"`` counterparts. ``"anarcii"``,
+            ``"anarcii_legacy"`` and ``"burn"`` are aliases of ``"anarcii_antibody"``,
+            ``"anarcii_antibody"`` and ``"burn_antibody"``. The model methods need a build
+            with the ``anarcii`` feature and number only their checkpoint's chains:
+            antibody (IGH, IGK, IGL), TCR (TRA, TRB, TRG, TRD) or heavy (IGH) for VNAR.
+            The single-pass ``"nat"`` model numbers every chain in one pass. ``"nat"`` always
+            runs on the CPU (``"nat:cpu"`` is a synonym); the GPU (CUDA, Metal, ROCm or Vulkan,
+            whichever the build has and Burn finds first) is used only by ``"nat:gpu"``, which
+            is for `number_many`. It raises ``immunum.Error`` with ``kind``
+            ``"device_unavailable"`` when there is no GPU, before any sequence is numbered, and
+            a Polars expression raises it even when there is one, since its rows already run on
+            every core.
+            Add ``:gpu`` to an ``"anarcii_*"`` or ``"burn_*"`` method name
+            (``"anarcii_antibody:gpu"``, ``"burn_tcr_speed:gpu"``) to run its model on the GPU
+            (CUDA, Metal, ROCm or Vulkan, whichever the build has). The GPU is never chosen
+            automatically, only by this suffix, and it pays off only for many sequences
+            numbered together with `number_many` (only the ``:gpu`` methods have it): one
+            sequence is slower on a GPU than on the CPU. The same ``immunum.Error`` with ``kind`` ``"device_unavailable"`` is raised
+            when there is no GPU, and a Polars expression raises it for every ``:gpu`` method of
+            these families, since its rows already run on every core.
+            They read at most 200 residues: a longer sequence gets ``error_kind``
+            ``"sequence_too_long"``. Their confidence is the model's score divided by 30,
+            at most 1.
 
     Raises:
         immunum.Error: A ``ValueError`` raised when the arguments are wrong. Its
             ``kind`` attribute names what went wrong: ``"invalid_chain"`` (an unknown
-            chain, or no chains), ``"invalid_scheme"``, ``"unsupported_chain"`` (a
-            non-IMGT scheme for TCR chains) or ``"invalid_min_confidence"``.
+            chain, or no chains), ``"invalid_scheme"``, ``"invalid_method"``,
+            ``"unsupported_chain"`` (a non-IMGT scheme for TCR chains),
+            ``"unsupported_method_chain"`` (a method that uses the model, for TCR
+            chains), ``"method_unavailable"`` (a method that uses the model, in a build
+            without the feature), ``"device_unavailable"`` (``"nat:gpu"`` with no usable GPU),
+            ``"number_many_needs_gpu"`` (`number_many` on a method without ``:gpu``)
+            or ``"invalid_min_confidence"``.
     """
 
     def __init__(
@@ -218,9 +264,13 @@ class Annotator:
         chains: list[str],
         scheme: str,
         min_confidence: float | None = None,
+        method: str = "alignment",
     ):
         self._annotator = _Annotator(
-            chains=chains, scheme=scheme, min_confidence=min_confidence
+            chains=chains,
+            scheme=scheme,
+            min_confidence=min_confidence,
+            method=method,
         )
 
     def number(self, sequence: str) -> NumberingResult:
@@ -235,6 +285,47 @@ class Annotator:
             ``error_kind`` are set and all other fields are ``None``.
         """
         return NumberingResult(**self._annotator.number(sequence))
+
+    def number_many(self, sequences: list[str]) -> list[NumberingResult]:
+        """Number many sequences at once: one `NumberingResult` per sequence, in order.
+
+        Each result is what `number` returns for that sequence, including a result with
+        ``error`` and ``error_kind`` set for a sequence that can't be numbered: one bad
+        sequence does not raise for the whole list.
+
+        This is the batch call of the GPU, and only the explicit GPU methods have it:
+        ``"nat:gpu"``, ``"anarcii_*:gpu"`` and ``"burn_*:gpu"``. The sequences are decoded
+        together in padded batches (sorted by length, at most 256 at a time), which is much
+        faster per sequence than one at a time: a GPU takes about as long for 100 sequences as
+        for one. For any other method (alignment, ``"nat"``, ``"nat:cpu"``, the CPU
+        ``"anarcii_*"`` and ``"burn_*"``) it raises ``immunum.Error`` with ``kind``
+        ``"number_many_needs_gpu"`` before numbering anything: for one sequence use `number`,
+        and for many sequences on the CPU use the Polars expression
+        (``immunum.polars.number``).
+
+        ```python
+        from immunum import Annotator
+
+        annotator = Annotator(
+            chains=["ig"], scheme="imgt", method="anarcii_antibody:gpu"
+        )
+        results = annotator.number_many(sequences)
+        ```
+
+        Args:
+            sequences: Amino-acid sequence strings (single-letter codes).
+
+        Returns:
+            A list of `NumberingResult`, one per sequence, in the order given.
+
+        Raises:
+            immunum.Error: With ``kind`` ``"number_many_needs_gpu"`` for a method that is
+                not a ``:gpu`` method.
+        """
+        return [
+            NumberingResult(**result)
+            for result in self._annotator.number_many(list(sequences))
+        ]
 
     def number_domains(self, sequence: str) -> list[NumberingResult]:
         """Number every variable domain in a sequence, such as both domains of an scFv.

@@ -18,6 +18,8 @@ include = [
     "src/**",
     "build.rs",
     "resources/consensus/*.csv",
+    "resources/anarcii/*",
+    "resources/nat/*",
     "/README.md",
     "/LICENSE",
     "Cargo.toml",
@@ -38,6 +40,17 @@ polars = [
     "dep:postcard",
 ]
 wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+# Numbering with the ANARCII language model (a port on Burn) as an alternative to alignment.
+# Needs Rust 1.95 or newer, unlike the rest of immunum.
+anarcii = ["dep:burn"]
+# The same models on an NVIDIA GPU (Burn's CUDA backend), for the batched forward pass benchmark
+# `examples/nat_gpu_bench.rs`; needs the CUDA toolkit libraries at run time.
+cuda = ["anarcii", "burn/cuda"]
+# The other GPU backends Burn has: Apple's Metal, AMD's ROCm and Vulkan. `nat:gpu` uses the first of
+# the compiled ones, in Burn's order (CUDA, Metal, ROCm, Vulkan).
+metal = ["anarcii", "burn/metal"]
+rocm = ["anarcii", "burn/rocm"]
+vulkan = ["anarcii", "burn/vulkan"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -48,6 +61,25 @@ strum_macros = "0.27"
 toml = { version = "0.8", optional = true }
 chrono = { version = "0.4", optional = true }
 clap = { version = "4.5.60", features = ["derive"], optional = true }
+# Pinned exactly: Burn is pre-1.0 and its kernels can change numerics between releases.
+# `flex` is Burn's pure-Rust CPU backend. It pulls gemm-f16, which assembles ARM half-precision
+# instructions that the assembler rejects in unoptimised builds unless the `fp16` target feature
+# is on, and most ARM64 processors don't have it. `profile.dev.package.gemm-f16` at the end of
+# this file compiles that crate optimised instead.
+# Burn's own threading stays off: it is the `rayon` feature, which is part of burn-flex's
+# defaults, so keep `default-features = false`. With it off, one numbering runs on exactly one
+# thread, and whatever numbers several sequences at once, such as Polars, decides the
+# parallelism. Another crate in a dependency list that enables Burn's defaults would switch the
+# threading on for every user of Burn in that build.
+burn = { version = "=0.22.1", default-features = false, features = [
+    "std",
+    "flex",
+    # `simd`: Burn's SIMD kernels for the elementwise ops (the matmuls are SIMD through `gemm`
+    # either way); about 12-19% more sequences per second on one thread. `apple-amx` is the
+    # experimental Apple matrix path of `gemm`, which gave nothing on an M5.
+    "simd",
+    "apple-amx",
+], optional = true }
 
 pyo3 = { version = "0.25.0", features = [
     "abi3-py39",
@@ -111,3 +143,21 @@ required-features = ["dev-tools"]
 name = "speed-benchmark"
 path = "benches/speed_benchmark.rs"
 harness = false
+
+# The two numbering methods on the same sequences; `task benchmark-anarcii`
+[[bench]]
+name = "anarcii-benchmark"
+path = "benches/anarcii_benchmark.rs"
+harness = false
+required-features = ["anarcii"]
+
+# `nat` numbering of a FASTA file: the per-sequence loop on the CPU against `number_many` of `nat:gpu`
+[[example]]
+name = "nat_many_bench"
+path = "examples/nat_many_bench.rs"
+required-features = ["anarcii"]
+
+# See the `burn` dependency: without this, unoptimised builds fail on ARM64 processors without
+# half-precision arithmetic. Profile settings apply only when immunum is the package being built.
+[profile.dev.package.gemm-f16]
+opt-level = 3

@@ -15,6 +15,9 @@ its reference numbering: "Numbered exactly" counts sequences with every position
 correct" counts residues. Only IMGT numbers TCR chains (A, B, G, D). For how the antibody
 references were made, see [Ground-truth labelling](#ground-truth-labelling).
 
+This table covers numbering by alignment. The `anarcii` method numbers with a model instead
+and is measured separately: see [Accuracy](../usage/anarcii.md#accuracy) on its page.
+
 <!-- benchmark-accuracy -->
 
 ## Comparison with other tools

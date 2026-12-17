@@ -335,7 +335,7 @@ class TestPolarsErrorCases:
     """Every case in tests/error_cases.json, reported with its kind and message."""
 
     @pytest.mark.parametrize("function", FUNCTIONS)
-    @pytest.mark.parametrize("case", ERROR_CASES["setup"])
+    @pytest.mark.parametrize("case", ERROR_CASES["setup"] + ERROR_CASES["method_setup"])
     def test_setup_raises_when_the_expression_is_built(self, case, function):
         with pytest.raises(immunum.Error) as raised:
             getattr(imp, function)(
@@ -343,6 +343,7 @@ class TestPolarsErrorCases:
                 chains=case["chains"],
                 scheme=case["scheme"],
                 min_confidence=case["min_confidence"],
+                method=case.get("method"),
             )
         assert isinstance(raised.value, ValueError)
         assert raised.value.kind == case["kind"]
@@ -398,3 +399,14 @@ class TestPolarsErrorCases:
             .to_dicts()
         )
         assert row["error"] is None
+
+
+def test_the_aliases_and_the_plain_aligner_agree_on_a_numbered_sequence():
+    heavy = "QVTLKESGPTLVKPTQTLTLTCTFSGFSLRTSRVGVSWIRQPPGKALEWLAHIYWDDDKRYNPSLKSRLTISKDTSKNQVVLTMTNMDPVDTATYYCARRGFYGRKYEVNHFDYWGQGTTVTVSS"
+    df = polars.DataFrame({"sequence": [heavy]})
+    results = {}
+    for name in ["anarcii_legacy", "anarcii", "anarcii_antibody", "burn_antibody", "burn"]:
+        results[name] = df.select(
+            imp.number("sequence", chains=["ig"], scheme="imgt", method=name).alias("n")
+        )["n"].to_list()
+    assert all(result == results["anarcii_antibody"] for result in results.values())

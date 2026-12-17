@@ -16,10 +16,11 @@ It needs Polars: install with `pip install "immunum[polars]"`
 | `segment` | a struct with `prefix`, `fr1`, `cdr1`, `fr2`, `cdr2`, `fr3`, `cdr3`, `fr4`, `postfix`, `error`, `error_kind` |
 | `number_domains`, `segment_domains` | a list of those structs, one per domain, such as both domains of an scFv |
 
-Every expression takes either `chains`, `scheme` and optionally `min_confidence`, as
+Every expression takes either `chains`, `scheme` and optionally `min_confidence` and `method`, as
 [`Annotator`](python.md#creating-an-annotator) does, or a prebuilt `Annotator` as `annotator=`.
 Both give the same result and run as fast. Either way the annotator is built when the expression
 is, so an unknown name raises `immunum.Error` right there, before any query runs.
+`method="anarcii_antibody"` (or any other `anarcii_*`/`burn_*` method) numbers with an ANARCII model; see [The ANARCII method](anarcii.md).
 `numbering_method()` and `segmentation_method()` are deprecated; use `number(..., annotator=...)`
 and `segment(..., annotator=...)`.
 

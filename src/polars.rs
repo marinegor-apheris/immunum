@@ -39,7 +39,8 @@ fn deserialize_annotator_from_bytes<'de, D: Deserializer<'de>>(
         }
     }
     let bytes = d.deserialize_bytes(BytesVisitor)?;
-    postcard::from_bytes(&bytes).map_err(serde::de::Error::custom)
+    let annotator: Annotator = postcard::from_bytes(&bytes).map_err(serde::de::Error::custom)?;
+    annotator.for_polars().map_err(serde::de::Error::custom)
 }
 
 #[derive(Serialize, Deserialize)]

@@ -560,7 +560,10 @@ fn jsonl_records(stdout: Vec<u8>) -> Vec<serde_json::Value> {
 
 #[test]
 fn setup_errors_exit_with_the_shared_message() {
-    for case in error_cases()["setup"].as_array().unwrap() {
+    let table = error_cases();
+    let mut cases = table["setup"].as_array().unwrap().clone();
+    cases.extend(table["method_setup"].as_array().unwrap().iter().cloned());
+    for case in &cases {
         let chains = chain_list(case);
         if chains.is_empty() {
             // The command line can't express an empty chain list
@@ -575,6 +578,9 @@ fn setup_errors_exit_with_the_shared_message() {
         ];
         if let Some(min_confidence) = case["min_confidence"].as_f64() {
             args.extend(["--min-confidence".to_string(), min_confidence.to_string()]);
+        }
+        if let Some(method) = case["method"].as_str() {
+            args.extend(["--method".to_string(), method.to_string()]);
         }
         args.push("EVQLVESGGGLVKPGGSLKLSCAASGFTFSSYAMS".to_string());
         immunum()

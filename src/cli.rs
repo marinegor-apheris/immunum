@@ -14,7 +14,11 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(name = "immunum", version, about = "Immune receptor sequence numbering")]
+#[command(
+    name = "immunum",
+    version,
+    about = "Immune receptor sequence numbering"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -40,6 +44,9 @@ struct AnnotateArgs {
     /// Chain filter: h,k,l,a,b,g,d or groups: ig, tcr, all
     #[arg(short, long, default_value = "ig")]
     chain: String,
+    /// Numbering method: alignment, anarcii_<family>, burn_<family> or nat (antibody, antibody_speed, tcr, tcr_speed, vnar, nat; the model methods need a build with the `anarcii` feature)
+    #[arg(short, long, default_value = "alignment")]
+    method: String,
     /// Output format: tsv, json, jsonl
     #[arg(short, long, default_value = "tsv")]
     format: String,
@@ -118,10 +125,15 @@ impl Run {
             ));
         }
 
-        let annotator = Annotator::from_names(
+        let method: crate::Method = args
+            .method
+            .parse()
+            .map_err(|e: crate::Error| e.to_string())?;
+        let annotator = Annotator::from_names_with_method(
             args.chain.split(','),
             &args.scheme,
             Some(args.min_confidence),
+            method,
         )
         .map_err(|e| e.to_string())?;
         let format = OutputFormat::from_str(&args.format)?;

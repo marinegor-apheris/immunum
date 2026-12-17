@@ -33,7 +33,7 @@ immunum = "immunum._internal:_run_cli"
 
 [tool.maturin]
 module-name = "immunum._internal"
-features = ["python", "polars", "cli"]
+features = ["python", "polars", "cli", "anarcii", "metal"]
 profile = "release"
 
 

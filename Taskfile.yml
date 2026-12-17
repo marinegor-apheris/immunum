@@ -64,6 +64,21 @@ tasks:
             - cargo test --no-default-features --profile {{.PROFILE}}
             - cargo test --test cli --profile {{.PROFILE}}
 
+    # Needs Rust 1.95 or newer, as Burn does. The ignored `full_scale` test of
+    # tests/anarcii_parity.rs numbers every antibody of the validation fixtures against a
+    # file that `uv run scripts/anarcii_golden.py --full --output /tmp/anarcii_full.jsonl`
+    # writes; run it with `ANARCII_FULL_PARITY=/tmp/anarcii_full.jsonl task test-anarcii --
+    # --ignored --nocapture`.
+    test-anarcii:
+        desc: "Tests with the anarcii feature: the model port and its parity with ANARCII"
+        sources:
+            - src/**/*.rs
+            - resources/anarcii/**/*
+            - fixtures/anarcii_golden.jsonl
+            - tests/anarcii_parity.rs
+        cmds:
+            - cargo test --no-default-features --features anarcii {{.CLI_ARGS}}
+
     build-wasm:
         sources:
             - src/**/*.rs
@@ -169,6 +184,29 @@ tasks:
     benchmark-cli:
         desc: "Speed benchmark using Criterion (benches/speed_benchmark.rs)"
         cmd: cargo bench --no-default-features {{.CLI_ARGS}}
+
+    benchmark-anarcii:
+        desc: "Alignment against the ANARCII model on the same sequences (benches/anarcii_benchmark.rs)"
+        cmd: cargo bench --no-default-features --features anarcii --bench anarcii-benchmark {{.CLI_ARGS}}
+
+    benchmark-anarcii-comparison:
+        desc: "Both methods against the ANARCII Python package on the same sequences, on one core (benches/anarcii_comparison.py)"
+        cmd: uv run benches/anarcii_comparison.py {{.CLI_ARGS}}
+
+    benchmark-anarcii-accuracy:
+        desc: "Alignment and the model methods against the reference numberings of fixtures/validation, for every family (benches/anarcii_accuracy.py)"
+        cmd: |
+          uv run benches/anarcii_accuracy.py --family antibody {{.CLI_ARGS}} &&
+          uv run benches/anarcii_accuracy.py --family tcr {{.CLI_ARGS}} &&
+          uv run benches/anarcii_accuracy.py --family vnar {{.CLI_ARGS}}
+
+    benchmark-models-speed:
+        desc: "Speed of every model method, native Python and through Polars (benches/model_speed.py)"
+        cmd: uv run benches/model_speed.py {{.CLI_ARGS}}
+
+    benchmark-models-package:
+        desc: "Every model method against the ANARCII Python package on the same sequences, on one core (benches/model_package_comparison.py)"
+        cmd: uv run benches/model_package_comparison.py {{.CLI_ARGS}}
 
     benchmark-comparison:
         desc: "Speed + correctness benchmark: immunum vs antpack vs anarci (1k IGH sequences)"

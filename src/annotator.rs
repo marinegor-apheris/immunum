@@ -1,12 +1,13 @@
 //! High-level API for sequence annotation and chain detection
 use std::cell::RefCell;
+
 use std::ops::Range;
 
 use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
 use crate::error::{Error, Result, SequenceError};
 use crate::numbering::{apply_numbering, segment as segment_positions, SEGMENT_NAMES};
 use crate::scoring::ScoringMatrix;
-use crate::types::{Chain, Position, Scheme};
+use crate::types::{Chain, Method, Position, Scheme};
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -26,7 +27,8 @@ pub struct NumberingResult {
     pub cons_start: usize,
     /// Last aligned consensus position
     pub cons_end: usize,
-    /// Confidence score (normalized alignment score)
+    /// Confidence score: the normalized alignment score, or with a model method the
+    /// model's score divided by 30. Between 0 and 1.
     pub confidence: f32,
     /// 0-based index of the first antibody residue in the query (0 when no prefix)
     pub query_start: usize,
@@ -131,7 +133,11 @@ pub fn per_domain<T>(results: Result<Vec<T>, SequenceError>) -> Vec<Result<T, Se
     }
 }
 
-/// Annotator for numbering sequences
+/// An annotator for numbering sequences.
+///
+/// It numbers with one [`Method`]: by alignment, or with the ANARCII model when built with
+/// the `anarcii` feature. [`Annotator::new`] numbers by alignment;
+/// [`Annotator::with_method`] chooses.
 #[cfg_attr(
     feature = "python",
     pyclass(name = "_Annotator", module = "immunum._internal")
@@ -143,10 +149,68 @@ pub struct Annotator {
     pub(crate) scheme: Scheme,
     pub(crate) chains: Vec<Chain>,
     pub(crate) min_confidence: f32,
+    // Defaulted, so an annotator stored as JSON before methods existed still reads back
+    #[serde(default)]
+    pub(crate) method: Method,
 }
 
 impl Annotator {
+    /// This annotator as a Polars expression runs it: `nat` there means `nat:cpu`, and a `:gpu`
+    /// method, `nat:gpu` included, is refused even when a GPU exists, because the rows of an
+    /// expression already run in parallel on the cores.
+    #[cfg_attr(not(feature = "polars"), allow(dead_code))]
+    pub(crate) fn for_polars(mut self) -> Result<Self> {
+        // A GPU for the ANARCII models is for the plain Python interface only: it pays off
+        // when one call numbers many sequences together, while the rows of an expression
+        // already run on every core, one sequence at a time.
+        if self.method.is_gpu_model() || self.method == Method::NatGpu {
+            return Err(Error::DeviceUnavailable {
+                method: self.method,
+                reason: format!(
+                    "a Polars expression runs its rows in parallel on the CPU cores, where a \
+                     GPU does not help: use `{}` there, and `{}` from the Python `Annotator` \
+                     (`number` or `number_many`) for the GPU",
+                    self.method.on_cpu().name(),
+                    self.method.name()
+                ),
+            });
+        }
+        if self.method == Method::Nat {
+            self.method = Method::NatCpu;
+        }
+        Ok(self)
+    }
+
+    /// An error when `method` runs on a GPU and this machine or build has none to use.
+    #[cfg(feature = "anarcii")]
+    pub(crate) fn check_device(method: Method) -> Result<()> {
+        if method == Method::NatGpu || method.is_gpu_model() {
+            if let Err(reason) = crate::nat::gpu_status() {
+                return Err(Error::DeviceUnavailable {
+                    method,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// An annotator that numbers by alignment, from chains and a scheme.
     pub fn new(chains: &[Chain], scheme: Scheme, min_confidence: Option<f32>) -> Result<Self> {
+        Self::with_method(chains, scheme, min_confidence, Method::Alignment)
+    }
+
+    /// An annotator from chains, a scheme and a numbering method.
+    ///
+    /// A model method needs the `anarcii` feature and numbers only its checkpoint's chains
+    /// ([`Method::supports_chain`]): a chain outside them is an error, like a scheme without
+    /// rules for that chain.
+    pub fn with_method(
+        chains: &[Chain],
+        scheme: Scheme,
+        min_confidence: Option<f32>,
+        method: Method,
+    ) -> Result<Self> {
         if chains.is_empty() {
             return Err(Error::InvalidChain("no chains given".to_string()));
         }
@@ -156,7 +220,19 @@ impl Annotator {
 
         for &chain in chains {
             scheme.validate_chain(chain)?;
+            if method.uses_model() && !method.supports_chain(chain) {
+                return Err(Error::UnsupportedMethodChain { method, chain });
+            }
         }
+
+        #[cfg(not(feature = "anarcii"))]
+        if method.uses_model() {
+            return Err(Error::MethodUnavailable { method });
+        }
+
+        // An explicit GPU is an error now, before any sequence is numbered, when there is none.
+        #[cfg(feature = "anarcii")]
+        Self::check_device(method)?;
 
         let matrices = chains
             .iter()
@@ -168,27 +244,213 @@ impl Annotator {
             scheme,
             chains: chains.to_vec(),
             min_confidence: min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE),
+            method,
         })
     }
 
     /// An annotator from chain and scheme names, as a user writes them: see [`Chain::parse_names`]
-    /// for the chains and [`Scheme`] for the scheme.
+    /// for the chains and [`Scheme`] for the scheme. Numbers by alignment.
     pub fn from_names<'a>(
         chains: impl IntoIterator<Item = &'a str>,
         scheme: &str,
         min_confidence: Option<f32>,
     ) -> Result<Self> {
-        Self::new(
+        Self::from_names_with_method(chains, scheme, min_confidence, Method::Alignment)
+    }
+
+    /// An annotator from chain, scheme and method names, as a user writes them: see
+    /// [`Chain::parse_names`], [`Scheme`] and [`Method`].
+    pub fn from_names_with_method<'a>(
+        chains: impl IntoIterator<Item = &'a str>,
+        scheme: &str,
+        min_confidence: Option<f32>,
+        method: Method,
+    ) -> Result<Self> {
+        Self::with_method(
             &Chain::parse_names(chains)?,
             scheme.parse()?,
             min_confidence,
+            method,
         )
     }
 
-    /// Number a sequence by aligning to the configured chain types and applying the numbering scheme
+    /// How this annotator numbers sequences
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// Number a sequence with this annotator's [`Method`] and apply the numbering scheme.
+    ///
+    /// The model methods (`nat*`, `anarcii_*`, `burn_*`) read at most 200 residues, as the ANARCII package does: a longer
+    /// sequence is cut to one slice, chosen by the package's rule, the slice is numbered, and the result's span is
+    /// the domain's place in the whole sequence.
     pub fn number(&self, sequence: &str) -> Result<NumberingResult, SequenceError> {
         validate_sequence(sequence)?;
         Ok(self.best_domain(sequence)?.numbered_as(self.scheme))
+    }
+
+    /// Number many sequences together on the GPU, one result per sequence, in the order given:
+    /// each is what [`Annotator::number`] returns for that sequence, an error included. A
+    /// sequence that can't be numbered doesn't stop the others.
+    ///
+    /// Only the explicit GPU methods (`nat:gpu`, `anarcii_*:gpu`, `burn_*:gpu`) have a batched
+    /// call: the sequences are decoded in padded batches sorted by length, which is what the GPU
+    /// is fast at. For any other method this is an
+    /// [`Error::NumberManyNeedsGpu`], returned before any sequence is numbered: number one
+    /// sequence with [`number`](Self::number), and many on the CPU with the Polars expression.
+    pub fn number_many(
+        &self,
+        sequences: &[&str],
+    ) -> Result<Vec<Result<NumberingResult, SequenceError>>> {
+        if !(self.method.is_gpu_model() || self.method == Method::NatGpu) {
+            return Err(Error::NumberManyNeedsGpu {
+                method: self.method,
+            });
+        }
+        #[cfg(feature = "anarcii")]
+        return Ok(self.number_batch(sequences));
+        #[cfg(not(feature = "anarcii"))]
+        Err(Error::MethodUnavailable {
+            method: self.method,
+        })
+    }
+
+    /// The batched decode behind [`number_many`](Self::number_many), on whichever device this
+    /// annotator's method runs, with no check of the method. It exists so tests can compare the
+    /// batched decode against single-sequence numbering on the CPU; it is not a public interface.
+    #[doc(hidden)]
+    #[cfg(feature = "anarcii")]
+    pub fn number_batch(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
+        if self.method.is_nat() {
+            self.number_many_nat(sequences)
+        } else {
+            self.number_many_with_model(sequences)
+        }
+    }
+
+    /// [`number_batch`](Self::number_batch) for the `nat` models: a sequence longer than the
+    /// ANARCII package's 200 residues is cut to one slice as [`number`](Self::number) cuts it, the
+    /// slices and the shorter sequences run together in padded batches, then each gets the steps
+    /// `number` takes.
+    #[cfg(feature = "anarcii")]
+    fn number_many_nat(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
+        let mut results: Vec<Option<Result<NumberingResult, SequenceError>>> =
+            (0..sequences.len()).map(|_| None).collect();
+        let mut runnable = Vec::new();
+        for (index, sequence) in sequences.iter().enumerate() {
+            if let Err(error) = validate_sequence(sequence) {
+                results[index] = Some(Err(error));
+            } else {
+                runnable.push(index);
+            }
+        }
+        let parts: Vec<Range<usize>> = runnable
+            .iter()
+            .map(|&index| self.sliced(sequences[index], 0..sequences[index].len()))
+            .collect();
+        let residues: Vec<&str> = runnable
+            .iter()
+            .zip(&parts)
+            .map(|(&index, part)| &sequences[index][part.clone()])
+            .collect();
+        let options = crate::nat::NatOptions {
+            allowed_chains: self.chains.clone(),
+            allowed_species: None,
+            device: self.method.model_device(),
+        };
+        let numberings = crate::nat::align_many(&residues, &options);
+        for ((&index, part), numbering) in runnable.iter().zip(parts).zip(numberings) {
+            let sequence = sequences[index];
+            results[index] = Some(
+                numbering
+                    .map_err(|failure| SequenceError::ModelDeclined {
+                        score: failure.score,
+                        reason: failure.reason,
+                    })
+                    .and_then(|numbered| self.model_domain_from(sequence, part, numbered.inner))
+                    .and_then(|domain| {
+                        if domain.confidence < self.min_confidence {
+                            Err(SequenceError::LowConfidence {
+                                confidence: domain.confidence,
+                                threshold: self.min_confidence,
+                            })
+                        } else {
+                            Ok(domain.numbered_as(self.scheme))
+                        }
+                    }),
+            );
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every sequence has a result"))
+            .collect()
+    }
+
+    /// [`number_batch`](Self::number_batch) for the ANARCII and `burn_*` models: the batched model
+    /// run, then the same steps [`number`](Self::number) takes for each sequence.
+    #[cfg(feature = "anarcii")]
+    fn number_many_with_model(
+        &self,
+        sequences: &[&str],
+    ) -> Vec<Result<NumberingResult, SequenceError>> {
+        use crate::anarcii::{align_many, number_many};
+
+        let method = self.method;
+        let kind = method
+            .model_kind()
+            .expect("every model method has a checkpoint");
+        let mut results: Vec<Option<Result<NumberingResult, SequenceError>>> =
+            (0..sequences.len()).map(|_| None).collect();
+        // The sequences the model runs on: the valid ones that fit its context
+        let mut runnable = Vec::new();
+        for (index, sequence) in sequences.iter().enumerate() {
+            if let Err(error) = validate_sequence(sequence) {
+                results[index] = Some(Err(error));
+            } else {
+                runnable.push(index);
+            }
+        }
+        // A sequence longer than the context is cut to one slice, as `number` does
+        let parts: Vec<Range<usize>> = runnable
+            .iter()
+            .map(|&index| self.sliced(sequences[index], 0..sequences[index].len()))
+            .collect();
+        let residues: Vec<&str> = runnable
+            .iter()
+            .zip(&parts)
+            .map(|(&index, part)| &sequences[index][part.clone()])
+            .collect();
+        let device = method.model_device();
+        let numberings = if method.uses_anarcii_rules() {
+            number_many(&residues, kind, device)
+        } else {
+            align_many(&residues, kind, device)
+        };
+        for ((&index, part), numbering) in runnable.iter().zip(parts).zip(numberings) {
+            let sequence = sequences[index];
+            results[index] = Some(
+                numbering
+                    .map_err(|failure| SequenceError::ModelDeclined {
+                        score: failure.score,
+                        reason: failure.reason,
+                    })
+                    .and_then(|numbering| self.model_domain_from(sequence, part, numbering))
+                    .and_then(|domain| {
+                        if domain.confidence < self.min_confidence {
+                            Err(SequenceError::LowConfidence {
+                                confidence: domain.confidence,
+                                threshold: self.min_confidence,
+                            })
+                        } else {
+                            Ok(domain.numbered_as(self.scheme))
+                        }
+                    }),
+            );
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every sequence has a result"))
+            .collect()
     }
 
     /// Segment a sequence into FR/CDR regions
@@ -241,6 +503,11 @@ impl Annotator {
     /// [`MIN_SEQUENCE_LENGTH`] or its best alignment falls below the minimum confidence. A domain
     /// shorter than [`MIN_SEQUENCE_LENGTH`] is not reported, but the residues around it are searched.
     ///
+    /// With a model method, a part longer than the 200 residues of the ANARCII package's context is cut to one
+    /// slice before it is numbered (see [`Annotator::number`]), so the domain found in a long part is the one in
+    /// its slice, and the residues on both sides of it, the rest of the part included, are searched in turn: a
+    /// long multi-domain sequence gives every domain the search can reach.
+    ///
     /// When there is no domain, the error says why, from the best alignment of the whole sequence:
     /// [`SequenceError::LowConfidence`] when it falls below the minimum confidence, as
     /// [`Annotator::number`] reports it, or [`SequenceError::DomainTooShort`] when it is confident but
@@ -249,33 +516,13 @@ impl Annotator {
         validate_sequence(sequence)?;
         let best = self.best_domain(sequence)?;
         let best_length = best.query_end + 1 - best.query_start;
-
-        // Every confident alignment found, with the part of the sequence it was the best of
-        let mut found = vec![(best, 0..sequence.len())];
-        let mut domains = Vec::new();
-        while let Some((domain, part)) = found.pop() {
-            for side in [
-                part.start..domain.query_start,
-                domain.query_end + 1..part.end,
-            ] {
-                if side.len() >= MIN_SEQUENCE_LENGTH {
-                    let next = self.aligned_domain(sequence, side.clone());
-                    if next.confidence >= self.min_confidence {
-                        found.push((next, side));
-                    }
-                }
-            }
-            if domain.query_end + 1 - domain.query_start >= MIN_SEQUENCE_LENGTH {
-                domains.push(domain);
-            }
-        }
+        let mut domains = self.search_part(sequence, best, 0..sequence.len(), self.min_confidence);
         if domains.is_empty() {
             return Err(SequenceError::DomainTooShort {
                 length: best_length,
                 minimum: MIN_SEQUENCE_LENGTH,
             });
         }
-
         domains.sort_by_key(|domain| domain.query_start);
         for i in 1..domains.len() {
             domains[i - 1].tail_limit = domains[i].query_start;
@@ -283,8 +530,42 @@ impl Annotator {
         Ok(domains)
     }
 
+    // Every confident alignment found in `part`, whose best alignment is `best`, with the part of the
+    // sequence each was the best of; see `domains`.
+    fn search_part(
+        &self,
+        sequence: &str,
+        best: Domain,
+        part: Range<usize>,
+        minimum: f32,
+    ) -> Vec<Domain> {
+        let mut found = vec![(best, part)];
+        let mut domains = Vec::new();
+        while let Some((domain, part)) = found.pop() {
+            for side in [
+                part.start..domain.query_start,
+                domain.query_end + 1..part.end,
+            ] {
+                if side.len() >= MIN_SEQUENCE_LENGTH {
+                    // A side the model can't number simply holds no domain
+                    if let Ok(next) = self.aligned_domain(sequence, side.clone()) {
+                        if next.confidence >= minimum {
+                            found.push((next, side));
+                        }
+                    }
+                }
+            }
+            if domain.confidence >= minimum
+                && domain.query_end + 1 - domain.query_start >= MIN_SEQUENCE_LENGTH
+            {
+                domains.push(domain);
+            }
+        }
+        domains
+    }
+
     fn best_domain(&self, sequence: &str) -> Result<Domain, SequenceError> {
-        let domain = self.aligned_domain(sequence, 0..sequence.len());
+        let domain = self.aligned_domain(sequence, 0..sequence.len())?;
         if domain.confidence < self.min_confidence {
             return Err(SequenceError::LowConfidence {
                 confidence: domain.confidence,
@@ -294,15 +575,175 @@ impl Annotator {
         Ok(domain)
     }
 
-    // The domain of the best alignment of `sequence[part]`, whatever its confidence, placed in `sequence`
-    fn aligned_domain(&self, sequence: &str, part: Range<usize>) -> Domain {
-        let (chain, alignment) = self.get_best_alignment(&sequence[part.clone()]);
-        let confidence = if alignment.max_confidence_score > 0.0 {
-            (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0)
+    // The domain of `sequence[part]`, whatever its confidence, placed in `sequence`
+    fn aligned_domain(&self, sequence: &str, part: Range<usize>) -> Result<Domain, SequenceError> {
+        match self.method {
+            Method::Alignment => {
+                let (chain, alignment) = self.get_best_alignment(&sequence[part.clone()]);
+                let confidence = if alignment.max_confidence_score > 0.0 {
+                    (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Ok(Domain::new(
+                    chain,
+                    alignment,
+                    confidence,
+                    part.start,
+                    sequence.len(),
+                ))
+            }
+            method => self.model_domain(sequence, part, method),
+        }
+    }
+
+    // The domain the model numbers in `sequence[part]`, placed in `sequence`
+    #[cfg(feature = "anarcii")]
+    fn model_domain(
+        &self,
+        sequence: &str,
+        part: Range<usize>,
+        method: Method,
+    ) -> Result<Domain, SequenceError> {
+        // A sequence longer than the models' context is cut to one slice, the way the ANARCII
+        // package does (see `anarcii::window` and `nat::window`), and the slice numbered
+        let part = self.sliced(sequence, part);
+        let residues = &sequence[part.clone()];
+        let maximum = if method.is_nat() {
+            crate::nat::max_residues()
         } else {
-            0.0
+            crate::anarcii::MAX_SEQUENCE_LENGTH
         };
-        Domain::new(chain, alignment, confidence, part.start, sequence.len())
+        if residues.len() > maximum {
+            return Err(SequenceError::SequenceTooLong {
+                length: residues.len(),
+                maximum,
+            });
+        }
+        // The `anarcii_*` methods keep the model's own rule on the score, which refuses a
+        // sequence whatever the annotator's minimum is. The `burn_*` methods leave the score
+        // to the minimum.
+        // The single-pass `nat` model has its own checkpoint, and the chains this annotator
+        // was built with are infilled into its chain call: they become the only chain the
+        // model can call, so the model's chain identification complies with the annotator's
+        // by construction.
+        let numbering = if method.is_nat() {
+            use crate::nat::NatOptions;
+            let device = method.model_device();
+            let numbered = crate::nat::align(
+                residues,
+                &NatOptions {
+                    allowed_chains: self.chains.clone(),
+                    allowed_species: None,
+                    device,
+                },
+            )
+            .map_err(|failure| SequenceError::ModelDeclined {
+                score: failure.score,
+                reason: failure.reason,
+            })?;
+            // The model also calls a species, from its tail slot; the annotator's result
+            // has no field for it yet, so the call stays on `NatNumbering` until one
+            // exists.
+            let _ = numbered.species;
+            numbered.inner
+        } else {
+            let kind = method
+                .model_kind()
+                .expect("every model method has a checkpoint");
+            if method.uses_anarcii_rules() {
+                crate::anarcii::number(residues, kind, method.model_device())
+            } else {
+                crate::anarcii::align(residues, kind, method.model_device())
+            }
+            .map_err(|failure| SequenceError::ModelDeclined {
+                score: failure.score,
+                reason: failure.reason,
+            })?
+        };
+        self.model_domain_from(sequence, part, numbering)
+    }
+
+    // The part of `sequence[part]` the model numbers: all of it when it fits the context the ANARCII
+    // package reads (200 residues), else the one slice the package's rule chooses
+    #[cfg(feature = "anarcii")]
+    fn sliced(&self, sequence: &str, part: Range<usize>) -> Range<usize> {
+        if part.len() <= crate::anarcii::MAX_SEQUENCE_LENGTH {
+            return part;
+        }
+        let text = &sequence[part.clone()];
+        let slice = if self.method.is_nat() {
+            crate::nat::window::slice_of(text, self.method.model_device())
+        } else {
+            let kind = self
+                .method
+                .model_kind()
+                .expect("every model method has a checkpoint");
+            crate::anarcii::window::slice_of(text, kind, self.method.model_device())
+        };
+        part.start + slice.start..part.start + slice.end
+    }
+
+    // The domain a model's `numbering` of `sequence[part]` makes: the chain the annotator was
+    // built with, and the model's confidence, as `model_domain` and `number_many` both give it
+    #[cfg(feature = "anarcii")]
+    fn model_domain_from(
+        &self,
+        sequence: &str,
+        part: Range<usize>,
+        numbering: crate::anarcii::ModelNumbering,
+    ) -> Result<Domain, SequenceError> {
+        use crate::anarcii::SCORE_SCALE;
+
+        let method = self.method;
+        let residues = &sequence[part.clone()];
+        if !self.chains.contains(&numbering.chain) {
+            return Err(SequenceError::ChainMismatch {
+                chain: numbering.chain,
+                configured: self.chains.clone(),
+            });
+        }
+        // The `nat` model's logits are not on the scale the alignment's confidence is, and a model
+        // score is not comparable with it, so its numbering is scored against the chain's
+        // consensus the way an alignment is: one confidence for both methods. The other model
+        // methods report their model's score, as ANARCII does.
+        let confidence = if method.is_nat() {
+            let matrix = self
+                .matrices
+                .iter()
+                .find(|(chain, _)| *chain == numbering.chain)
+                .map(|(_, matrix)| matrix);
+            match matrix {
+                Some(matrix) => matrix.numbering_confidence(
+                    &residues.as_bytes()[numbering.query_start..],
+                    &numbering.states,
+                ),
+                None => 0.0,
+            }
+        } else {
+            (numbering.score / SCORE_SCALE).clamp(0.0, 1.0)
+        };
+        Ok(Domain::from_states(
+            numbering.chain,
+            confidence,
+            part.start + numbering.query_start,
+            part.start + numbering.query_end,
+            numbering.states,
+            sequence.len(),
+        ))
+    }
+
+    // Only a deserialized annotator from a build with the feature can get here
+    #[cfg(not(feature = "anarcii"))]
+    fn model_domain(
+        &self,
+        _sequence: &str,
+        _part: Range<usize>,
+        _method: Method,
+    ) -> Result<Domain, SequenceError> {
+        Err(SequenceError::InvalidSequence(
+            "the anarcii method is not available in this build".to_string(),
+        ))
     }
 
     /// Align the sequence to all loaded chain types and return the best match
@@ -362,6 +803,37 @@ impl Domain {
             cons_start: alignment.cons_start as usize,
             cons_end: alignment.cons_end as usize,
             states: alignment.positions[alignment.query_start..=alignment.query_end].to_vec(),
+            tail_limit,
+        }
+    }
+
+    // A domain the model numbered: one state per residue from `query_start` to `query_end`, with
+    // the consensus range the states cover
+    #[cfg_attr(not(feature = "anarcii"), allow(dead_code))]
+    pub(crate) fn from_states(
+        chain: Chain,
+        confidence: f32,
+        query_start: usize,
+        query_end: usize,
+        states: Vec<AlignedPosition>,
+        tail_limit: usize,
+    ) -> Self {
+        debug_assert_eq!(states.len(), query_end + 1 - query_start);
+        let mut cons = states.iter().filter_map(|state| match state {
+            AlignedPosition::Aligned(position) => Some(*position as usize),
+            AlignedPosition::Insertion() => None,
+        });
+        let cons_start = cons.next().unwrap_or(1);
+        let cons_end = cons.next_back().unwrap_or(cons_start);
+
+        Self {
+            chain,
+            confidence,
+            query_start,
+            query_end,
+            cons_start,
+            cons_end,
+            states,
             tail_limit,
         }
     }
@@ -489,7 +961,7 @@ impl NumberingResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ALL_CHAINS;
+    use crate::types::{ALL_CHAINS, IG_CHAINS, TCR_CHAINS};
 
     #[test]
     fn test_create_annotator() {
@@ -501,6 +973,140 @@ mod tests {
     fn test_create_annotator_with_chains() {
         let annotator = Annotator::new(&[Chain::IGH, Chain::IGK], Scheme::IMGT, None).unwrap();
         assert_eq!(annotator.matrices.len(), 2);
+    }
+
+    #[test]
+    fn the_method_defaults_to_alignment() {
+        let annotator = Annotator::new(&[Chain::IGH], Scheme::IMGT, None).unwrap();
+        assert_eq!(annotator.method(), Method::Alignment);
+    }
+
+    #[test]
+    fn an_annotator_saved_before_methods_deserializes_as_alignment() {
+        let json = r#"{"matrices":[],"scheme":"IMGT","chains":[],"min_confidence":0.5}"#;
+        let annotator: Annotator = serde_json::from_str(json).unwrap();
+        assert_eq!(annotator.method(), Method::Alignment);
+    }
+
+    #[test]
+    fn each_model_method_rejects_chains_its_checkpoint_cannot_number() {
+        let antibody = [
+            Method::AnarciiAntibody,
+            Method::AnarciiAntibodySpeed,
+            Method::BurnAntibody,
+            Method::BurnAntibodySpeed,
+        ];
+        let tcr = [
+            Method::AnarciiTcr,
+            Method::AnarciiTcrSpeed,
+            Method::BurnTcr,
+            Method::BurnTcrSpeed,
+        ];
+        for &chain in TCR_CHAINS {
+            for method in antibody {
+                assert!(matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Err(Error::UnsupportedMethodChain { .. })
+                ));
+            }
+        }
+        for &chain in IG_CHAINS {
+            for method in tcr {
+                assert!(matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Err(Error::UnsupportedMethodChain { .. })
+                ));
+            }
+        }
+        for chain in [Chain::IGK, Chain::IGL] {
+            for method in [Method::AnarciiVnar, Method::BurnVnar] {
+                assert!(matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Err(Error::UnsupportedMethodChain { .. })
+                ));
+            }
+        }
+        for (chain, method) in [
+            (Chain::IGH, Method::AnarciiAntibody),
+            (Chain::IGH, Method::AnarciiAntibodySpeed),
+            (Chain::TRA, Method::AnarciiTcr),
+            (Chain::TRB, Method::AnarciiTcrSpeed),
+            (Chain::IGH, Method::AnarciiVnar),
+            (Chain::IGK, Method::BurnAntibody),
+            (Chain::IGL, Method::BurnAntibodySpeed),
+            (Chain::TRG, Method::BurnTcr),
+            (Chain::TRD, Method::BurnTcrSpeed),
+            (Chain::IGH, Method::BurnVnar),
+            // The single-pass model carries every chain in its one vocabulary.
+            (Chain::IGH, Method::Nat),
+            (Chain::IGK, Method::Nat),
+            (Chain::IGL, Method::Nat),
+            (Chain::TRA, Method::Nat),
+            (Chain::TRB, Method::Nat),
+            (Chain::TRG, Method::Nat),
+            (Chain::TRD, Method::Nat),
+        ] {
+            // Without the `anarcii` feature the same call is `MethodUnavailable` instead.
+            assert!(
+                matches!(
+                    Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                    Ok(_) | Err(Error::MethodUnavailable { .. })
+                ),
+                "{method:?} should number {chain:?}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "anarcii"))]
+    #[test]
+    fn model_methods_need_their_feature() {
+        for (chain, method) in [
+            (Chain::IGH, Method::AnarciiAntibody),
+            (Chain::TRA, Method::AnarciiTcr),
+            (Chain::IGH, Method::AnarciiVnar),
+            (Chain::IGH, Method::BurnAntibody),
+            (Chain::TRA, Method::BurnTcr),
+            (Chain::IGH, Method::BurnVnar),
+            (Chain::IGH, Method::Nat),
+        ] {
+            assert!(matches!(
+                Annotator::with_method(&[chain], Scheme::IMGT, None, method),
+                Err(Error::MethodUnavailable { .. })
+            ));
+        }
+    }
+
+    // The single-pass model over its random-init checkpoint: whatever the weights
+    // score, the annotator's wiring runs — the chains the annotator was built with are
+    // infilled into the chain call, so a numbering that comes back carries one of
+    // them, and a refusal is a clean error record.
+    #[cfg(feature = "anarcii")]
+    #[test]
+    fn the_nat_method_numbers_through_the_annotator_or_refuses_cleanly() {
+        let annotator = Annotator::with_method(
+            &[Chain::IGH, Chain::IGK],
+            Scheme::IMGT,
+            Some(0.0),
+            Method::Nat,
+        )
+        .unwrap();
+        let sequence = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGLNWVRQAPGQGLEWMGWINT
+            YTNPNYAQGFTGRFVFSLDTSVRTAYLQMYLCLADDSVKTGTGGTQ"
+            .replace(['\n', ' '], "");
+        match annotator.number(&sequence) {
+            Ok(result) => {
+                assert!(
+                    result.chain == Chain::IGH || result.chain == Chain::IGK,
+                    "the infilled chain call is one of the annotator's"
+                );
+            }
+            Err(error) => match error {
+                SequenceError::ModelDeclined { .. }
+                | SequenceError::LowConfidence { .. }
+                | SequenceError::DomainTooShort { .. } => {}
+                other => panic!("unexpected error: {other:?}"),
+            },
+        }
     }
 
     // The range was only checked by the Python wrapper; JavaScript, Polars and the CLI accepted any value.
@@ -522,8 +1128,7 @@ mod tests {
         let annotator = Annotator::new(ALL_CHAINS, Scheme::IMGT, None).unwrap();
 
         // Known IGH sequence
-        let sequence =
-            "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
+        let sequence = "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
 
         let result = annotator.number(sequence).unwrap();
 
@@ -540,8 +1145,7 @@ mod tests {
     #[test]
     fn test_number_with_single_chain() {
         let annotator = Annotator::new(&[Chain::IGH], Scheme::IMGT, None).unwrap();
-        let sequence =
-            "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
+        let sequence = "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
 
         let result = annotator.number(sequence).unwrap();
         assert_eq!(result.chain, Chain::IGH);
@@ -627,6 +1231,70 @@ mod tests {
             spans(&format!("{FULL_IGH}{LINKER}{KAPPA}")),
             vec![(0, 118, Chain::IGH), (134, 246, Chain::IGK)]
         );
+    }
+
+    // A sequence longer than the 200 residues the model is given is cut to one slice, the domain
+    // numbered, and the residues on each side of it searched the same way: every domain is found
+    // once, in order, however long the sequence.
+    #[cfg(feature = "anarcii")]
+    #[test]
+    fn nat_numbers_a_long_sequence_by_one_slice_whatever_its_length() {
+        let annotator =
+            Annotator::with_method(ANTIBODY_CHAINS, Scheme::IMGT, Some(0.0), Method::NatCpu)
+                .unwrap();
+        for sequence in [
+            format!("{FULL_IGH}{KAPPA_CONSTANT}"),
+            format!("{KAPPA}{LINKER}{FULL_IGH}{LINKER}{KAPPA}").repeat(4),
+        ] {
+            assert!(sequence.len() > 200);
+            let result = annotator.number(&sequence).unwrap();
+            assert!(result.query_end < sequence.len());
+            assert_eq!(
+                result.positions.len(),
+                result.query_end + 1 - result.query_start
+            );
+            let batch = annotator.number_batch(&[sequence.as_str()]);
+            assert_eq!(batch[0].as_ref().unwrap().query_start, result.query_start);
+            assert_eq!(batch[0].as_ref().unwrap().query_end, result.query_end);
+        }
+        // A sequence of up to 200 residues is numbered whole: the span is the one of the domain
+        let alone = annotator.number(FULL_IGH).unwrap();
+        assert_eq!(
+            (alone.query_start, alone.query_end),
+            (0, FULL_IGH.len() - 1)
+        );
+    }
+
+    #[cfg(feature = "anarcii")]
+    #[test]
+    fn nat_finds_every_domain_of_a_sequence_longer_than_its_context() {
+        // Heavy-linker-kappa-linker units, until the sequence is more than one context long
+        let unit = format!("{FULL_IGH}{LINKER}{KAPPA}{LINKER}");
+        let repeats = crate::nat::max_residues() / unit.len() + 2;
+        let sequence = unit.repeat(repeats);
+        assert!(sequence.len() > crate::nat::max_residues());
+        let annotator =
+            Annotator::with_method(ANTIBODY_CHAINS, Scheme::IMGT, None, Method::NatCpu).unwrap();
+        let domains = annotator.domains(&sequence).unwrap();
+        let found: Vec<_> = domains
+            .iter()
+            .map(|domain| (domain.query_start, domain.query_end, domain.chain))
+            .collect();
+        assert_eq!(found.len(), 2 * repeats, "{found:?}");
+        let starts = (0..repeats).flat_map(|i| {
+            [
+                i * unit.len(),
+                i * unit.len() + FULL_IGH.len() + LINKER.len(),
+            ]
+        });
+        for (domain, start) in found.iter().zip(starts) {
+            assert!(domain.0.abs_diff(start) <= 2, "{found:?}");
+        }
+        assert!(found
+            .iter()
+            .enumerate()
+            .all(|(i, domain)| { domain.2 == if i % 2 == 0 { Chain::IGH } else { Chain::IGK } }));
+        assert!(found.windows(2).all(|pair| pair[0].1 < pair[1].0));
     }
 
     #[test]
@@ -989,8 +1657,7 @@ mod tests {
     #[test]
     fn test_segment_igh_sequence() {
         let annotator = Annotator::new(&[Chain::IGH], Scheme::IMGT, None).unwrap();
-        let sequence =
-            "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
+        let sequence = "QVQLVQSGAEVKRPGSSVTVSCKASGGSFSTYALSWVRQAPGRGLEWMGGVIPLLTITNYAPRFQGRITITADRSTSTAYLELNSLRPEDTAVYYCAREGTTGKPIGAFAHWGQGTLVTVSS";
         let segments = annotator.segment(sequence).unwrap();
         assert_eq!(segments.fr1, "QVQLVQSGAEVKRPGSSVTVSCKAS");
         assert_eq!(segments.cdr1, "GGSFSTYA");
@@ -1055,12 +1722,30 @@ mod tests {
     /// Kabat `deletion_order` tables were one entry short of that and sliced out of bounds, so these
     /// panicked at `numbering.rs:175` under Kabat while numbering fine under IMGT.
     const TRUNCATED_VHH_READS: &[(&str, &str)] = &[
-        ("CDR1", "GWFRQAPGKEREGGAYIYTSDGIARYSDSVKGRFTISVDGVKKILFLQMNELKAEDTATYYCASTGRSNDCGPAQKLLLHSARGGRDFGIWGQGTQVTVS"),
-        ("CDR3", "QLVESGGGLVQPGGSLRLSCAATGFTFSNNWMHWVRQAPGKGLEWVASISRSGGNTDYADSVKGRFTISRDNAKNTLYLHLNSLKPEDTAMYYCTNWGQGTQVTVS"),
-        ("CDR1", "GWFRQAPGKEREGVAFISSEGAPTYADSVQGRFTISRNVLPERLSLQMTRLKAEDTAMYYCALDPSWDGRRIVLHGTFAAWECPREERQAFGVWGLGTQVTVS"),
-        ("CDR3", "QLVESGGGLVQPGGSLRLSCAASGLTFSSHAMSWVRQAPGKGLEWVSGITGGGTSYYADPVKGRFTISRDNAKNSVYLQLNSLKAEDSAMYYCAKWGQGTQVTVS"),
-        ("CDR1", "TWVRQAPGKGLEWVSTINSGGDSTYYADSVKGRFTISQDSAKNILYLQMRSLKPEDTAMYYCAARSVGWCPLFEHWLGKRAYTPGGYFANWGQGTQVTVS"),
-        ("CDR1", "GWFRQAPGKEREGVAVIHKNIYVASNTPGAVFYADSVKGRFTISRDSAKNTLYLQMNSLKPEDAAMYSCAADSRYASCGWLLDRFRDFAYRGQGTQVTVS"),
+        (
+            "CDR1",
+            "GWFRQAPGKEREGGAYIYTSDGIARYSDSVKGRFTISVDGVKKILFLQMNELKAEDTATYYCASTGRSNDCGPAQKLLLHSARGGRDFGIWGQGTQVTVS",
+        ),
+        (
+            "CDR3",
+            "QLVESGGGLVQPGGSLRLSCAATGFTFSNNWMHWVRQAPGKGLEWVASISRSGGNTDYADSVKGRFTISRDNAKNTLYLHLNSLKPEDTAMYYCTNWGQGTQVTVS",
+        ),
+        (
+            "CDR1",
+            "GWFRQAPGKEREGVAFISSEGAPTYADSVQGRFTISRNVLPERLSLQMTRLKAEDTAMYYCALDPSWDGRRIVLHGTFAAWECPREERQAFGVWGLGTQVTVS",
+        ),
+        (
+            "CDR3",
+            "QLVESGGGLVQPGGSLRLSCAASGLTFSSHAMSWVRQAPGKGLEWVSGITGGGTSYYADPVKGRFTISRDNAKNSVYLQLNSLKAEDSAMYYCAKWGQGTQVTVS",
+        ),
+        (
+            "CDR1",
+            "TWVRQAPGKGLEWVSTINSGGDSTYYADSVKGRFTISQDSAKNILYLQMRSLKPEDTAMYYCAARSVGWCPLFEHWLGKRAYTPGGYFANWGQGTQVTVS",
+        ),
+        (
+            "CDR1",
+            "GWFRQAPGKEREGVAVIHKNIYVASNTPGAVFYADSVKGRFTISRDSAKNTLYLQMNSLKPEDAAMYSCAADSRYASCGWLLDRFRDFAYRGQGTQVTVS",
+        ),
     ];
 
     #[test]
@@ -1104,7 +1789,9 @@ mod tests {
     #[test]
     fn a_variable_cdr2_residue_keeps_fr2_whole() {
         for residue in ["I", "N", "H", "Q", "W", "G"] {
-            let sequence = format!("QVQLKESGPGLVAPSQSLSITCTVSGFSLTSYGVHWVRQPPGKGLEWLVV{residue}WAGGSTNYNSALMSRLSISKDNSKSQVFLKMNSLQTDDTAMYYCARDRGYYAMDYWGQGTSVTVSS");
+            let sequence = format!(
+                "QVQLKESGPGLVAPSQSLSITCTVSGFSLTSYGVHWVRQPPGKGLEWLVV{residue}WAGGSTNYNSALMSRLSISKDNSKSQVFLKMNSLQTDDTAMYYCARDRGYYAMDYWGQGTSVTVSS"
+            );
             let segments = imgt_segments(&sequence);
             assert_eq!(segments.fr2, "VHWVRQPPGKGLEWLVV", "{residue}");
             assert_eq!(segments.cdr2, format!("{residue}WAGGST"), "{residue}");
@@ -1158,7 +1845,9 @@ mod tests {
     // Human IGKV1-39*01 and IGKJ1 with an extra S in FR1
     #[test]
     fn an_extra_fr1_residue_keeps_residue_1() {
-        let segments = imgt_segments("DIQMTQSPSSSLSASVGDRVTITCRASQSISSYLNWYQQKPGKAPKLLIYAASSLQSGVPSRFSGSGSGTDFTLTISSLQPEDFATYYCQQSYSTPWTFGQGTKVEIK");
+        let segments = imgt_segments(
+            "DIQMTQSPSSSLSASVGDRVTITCRASQSISSYLNWYQQKPGKAPKLLIYAASSLQSGVPSRFSGSGSGTDFTLTISSLQPEDFATYYCQQSYSTPWTFGQGTKVEIK",
+        );
         assert_eq!(segments.prefix, "");
         assert_eq!(segments.fr1, "DIQMTQSPSSSLSASVGDRVTITCRAS");
     }
@@ -1184,5 +1873,157 @@ mod tests {
         ));
         assert_eq!(segments.cdr3, cdr3);
         assert!(segments.fr4.starts_with("WGQG"), "{}", segments.fr4);
+    }
+}
+
+#[cfg(all(test, feature = "anarcii"))]
+mod nat_device_tests {
+    use super::*;
+
+    const HEAVY: &str = "QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYGISWVRQAPGQGLEWMGWISAYNGNTNYAQKLQGRVTMTTDTSTSTAYMELRSLRSDDTAVYYCARDYYGSGSYYFDYWGQGTLVTVSS";
+
+    fn annotator(method: &str) -> Result<Annotator> {
+        Annotator::from_names_with_method(["ig"], "imgt", Some(0.0), method.parse()?)
+    }
+
+    #[test]
+    fn the_nat_methods_parse_in_any_case() {
+        assert_eq!("nat".parse::<Method>().unwrap(), Method::Nat);
+        assert_eq!("nat:cpu".parse::<Method>().unwrap(), Method::NatCpu);
+        assert_eq!("NAT:GPU".parse::<Method>().unwrap(), Method::NatGpu);
+        assert_eq!(Method::NatCpu.name(), "nat:cpu");
+        assert!(Method::NatGpu.is_nat() && !Method::Alignment.is_nat());
+    }
+
+    #[test]
+    fn the_gpu_suffix_parses_on_the_model_methods_and_only_selects_the_gpu() {
+        for family in [
+            "anarcii_antibody",
+            "anarcii_antibody_speed",
+            "anarcii_tcr",
+            "anarcii_tcr_speed",
+            "anarcii_vnar",
+            "burn_antibody",
+            "burn_antibody_speed",
+            "burn_tcr",
+            "burn_tcr_speed",
+            "burn_vnar",
+        ] {
+            let cpu: Method = family.parse().unwrap();
+            let gpu: Method = format!("{family}:GPU").parse().unwrap();
+            assert_ne!(cpu, gpu);
+            assert!(gpu.is_gpu_model() && !cpu.is_gpu_model());
+            assert_eq!(gpu.on_cpu(), cpu);
+            assert_eq!(gpu.name(), format!("{family}:gpu"));
+            assert_eq!(gpu.model_kind(), cpu.model_kind());
+            assert_eq!(gpu.uses_anarcii_rules(), cpu.uses_anarcii_rules());
+            assert_eq!(cpu.model_device(), crate::nat::NatDevice::Cpu);
+            assert_eq!(gpu.model_device(), crate::nat::NatDevice::Gpu);
+        }
+    }
+
+    #[test]
+    fn a_gpu_model_method_is_an_error_up_front_exactly_when_there_is_no_gpu() {
+        match (crate::nat::gpu_status(), annotator("anarcii_antibody:gpu")) {
+            (Ok(()), Ok(_)) => {}
+            (Err(_), Err(Error::DeviceUnavailable { method, .. })) => {
+                assert_eq!(method, Method::AnarciiAntibodyGpu);
+            }
+            (status, built) => panic!("GPU status {status:?}, building gave {:?}", built.err()),
+        }
+    }
+
+    #[test]
+    fn a_polars_expression_refuses_every_gpu_model_method() {
+        let plain = annotator("anarcii_antibody").unwrap().for_polars().unwrap();
+        assert_eq!(plain.method, Method::AnarciiAntibody);
+        // Built by hand, so the check does not depend on this machine having a GPU
+        let mut gpu = annotator("anarcii_antibody").unwrap();
+        gpu.method = Method::AnarciiAntibodyGpu;
+        let error = gpu.for_polars().err().expect("an error");
+        assert_eq!(error.kind(), "device_unavailable");
+        let message = error.to_string();
+        assert!(message.contains("anarcii_antibody:gpu"), "{message}");
+        assert!(message.contains("Polars"), "{message}");
+    }
+
+    #[test]
+    fn nat_cpu_and_plain_nat_always_build_and_number() {
+        for method in ["nat", "nat:cpu"] {
+            let result = annotator(method).unwrap().number(HEAVY).unwrap();
+            assert_eq!(result.chain, Chain::IGH, "{method}");
+        }
+    }
+
+    #[test]
+    fn nat_gpu_is_an_error_up_front_exactly_when_there_is_no_gpu() {
+        match (crate::nat::gpu_status(), annotator("nat:gpu")) {
+            (Ok(()), Ok(annotator)) => {
+                assert_eq!(annotator.number(HEAVY).unwrap().chain, Chain::IGH);
+            }
+            (
+                Err(reason),
+                Err(Error::DeviceUnavailable {
+                    method,
+                    reason: got,
+                }),
+            ) => {
+                assert_eq!(method, Method::NatGpu);
+                assert_eq!(&got, reason);
+            }
+            (status, built) => panic!(
+                "GPU status {status:?} but building nat:gpu gave {:?}",
+                built.map(|_| ())
+            ),
+        }
+    }
+
+    #[test]
+    fn a_polars_expression_runs_plain_nat_on_the_cpu_and_leaves_the_rest_alone() {
+        let nat = annotator("nat").unwrap().for_polars().unwrap();
+        assert_eq!(nat.method, Method::NatCpu);
+        let cpu = annotator("nat:cpu").unwrap().for_polars().unwrap();
+        assert_eq!(cpu.method, Method::NatCpu);
+        let alignment = annotator("alignment").unwrap().for_polars().unwrap();
+        assert_eq!(alignment.method, Method::Alignment);
+    }
+
+    #[test]
+    fn a_polars_expression_refuses_nat_gpu_whether_or_not_a_gpu_exists() {
+        // Built by hand, so the check does not depend on this machine having a GPU
+        let mut gpu = annotator("nat").unwrap();
+        gpu.method = Method::NatGpu;
+        let error = gpu.for_polars().err().expect("an error");
+        assert_eq!(error.kind(), "device_unavailable");
+        let message = error.to_string();
+        assert!(
+            message.contains("nat:gpu") && message.contains("Polars"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn plain_nat_is_on_the_cpu_and_only_nat_gpu_is_on_the_gpu() {
+        use crate::nat::NatDevice;
+        assert_eq!(Method::Nat.model_device(), NatDevice::Cpu);
+        assert_eq!(Method::NatCpu.model_device(), NatDevice::Cpu);
+        assert_eq!(Method::NatGpu.model_device(), NatDevice::Gpu);
+    }
+
+    #[test]
+    fn the_gpu_and_the_cpu_number_alike() {
+        if crate::nat::gpu_status().is_err() {
+            return;
+        }
+        let cpu = annotator("nat:cpu").unwrap();
+        let gpu = annotator("nat:gpu").unwrap();
+        let (a, b) = (cpu.number(HEAVY).unwrap(), gpu.number(HEAVY).unwrap());
+        assert_eq!(a.positions, b.positions);
+        assert!(
+            (a.confidence - b.confidence).abs() < 1e-3,
+            "{} vs {}",
+            a.confidence,
+            b.confidence
+        );
     }
 }

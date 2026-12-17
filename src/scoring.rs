@@ -3,6 +3,7 @@
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+use crate::alignment::AlignedPosition;
 use crate::types::Chain;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,49 @@ impl PositionScores {
 }
 
 impl ScoringMatrix {
+    /// The confidence an alignment would report for a numbering that something else produced:
+    /// the same sum, over the same positions, divided by the same maximum. `states` holds one
+    /// state per residue of `residues` (an IMGT position, or an insertion); each position
+    /// between the first and the last numbered one that no residue takes counts as a gap in the
+    /// query, and a position that counts for confidence adds the matrix's score for its residue
+    /// (or the gap penalty) to the sum and its maximum to the denominator. A numbering is
+    /// scored against the consensus, so the model's own score does not enter.
+    pub(crate) fn numbering_confidence(&self, residues: &[u8], states: &[AlignedPosition]) -> f32 {
+        let mut by_position: [Option<&PositionScores>; 256] = [None; 256];
+        for position in &self.positions {
+            by_position[usize::from(position.position)] = Some(position);
+        }
+        let (mut score, mut maximum) = (0.0f32, 0.0f32);
+        let mut previous: Option<u8> = None;
+        for (state, residue) in states.iter().zip(residues) {
+            let AlignedPosition::Aligned(position) = *state else {
+                continue;
+            };
+            if let Some(last) = previous {
+                for skipped in last.saturating_add(1)..position {
+                    if let Some(skipped) =
+                        by_position[usize::from(skipped)].filter(|p| p.counts_for_confidence)
+                    {
+                        score += skipped.gap_penalty;
+                        maximum += skipped.max_score;
+                    }
+                }
+            }
+            if let Some(scores) =
+                by_position[usize::from(position)].filter(|p| p.counts_for_confidence)
+            {
+                score += scores.score_for(residue.to_ascii_uppercase());
+                maximum += scores.max_score;
+            }
+            previous = Some(position);
+        }
+        if maximum > 0.0 {
+            (score / maximum).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// The built-in scoring matrix for a chain type
     pub fn load(chain: Chain) -> Self {
         let json = match chain {
@@ -70,6 +114,32 @@ impl ScoringMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_numbering_scored_against_the_matrix_has_the_alignments_confidence() {
+        use crate::alignment::align;
+        let heavy = "QVTLKESGPTLVKPTQTLTLTCTFSGFSLRTSRVGVSWIRQPPGKALEWLAHIYWDDDKRYNPSLKSRLTISKDTSKNQVVLTMTNMDPVDTATYYCARRGFYGRKYEVNHFDYWGQGTTVTVSS";
+        let kappa = "DIVMTQSPDSLAVSLGERATINCKSSQSVLYSSNSKNYLAWYQDKPGQPPKLLIYWASTRESGVPDRFSGSGSGTDFTLTISSLQAEDVAVYYCQQYYSTPYSFGQGTKLEIK";
+        let odd = "IVLTQSPAIMSASLGEEITLTCSASSSVNYMHWYQQKSGTSPKLLIYTTSNLASGVPSRFSGSGSGTFYSLTISSVEAEDAADYYCHQWSSYPTFGGGTKLEIK";
+        for (chain, sequence) in [
+            (Chain::IGH, heavy),
+            (Chain::IGK, kappa),
+            (Chain::IGH, kappa),
+            (Chain::IGK, odd),
+        ] {
+            // Flanks too: they are insertions and add nothing.
+            let query = format!("GSGS{sequence}AAAA");
+            let matrix = ScoringMatrix::load(chain);
+            let alignment = align(&query, &matrix.positions, None);
+            let expected =
+                (alignment.confidence_score / alignment.max_confidence_score).clamp(0.0, 1.0);
+            let got = matrix.numbering_confidence(query.as_bytes(), &alignment.positions);
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "{chain:?}: {got} vs {expected}"
+            );
+        }
+    }
 
     #[test]
     fn test_load_igh_matrix() {

@@ -6,6 +6,12 @@
 //! Chain type is detected automatically by aligning against all requested chains and
 //! selecting the best match.
 //!
+//! With the `anarcii` feature, an annotator can also number sequences with ports of ANARCII's
+//! sequence-to-sequence models — antibody, TCR and VNAR, in accuracy and speed variants where
+//! ANARCII ships one — either with ANARCII's own rules after the model or as a plain aligner:
+//! see [`Method`] and [`Annotator::with_method`]. The model methods produce IMGT positions,
+//! which every numbering scheme is then derived from.
+//!
 //! # Supported chains and schemes
 //!
 //! | Chain | Type | Schemes |
@@ -45,6 +51,8 @@
 //! - [`Position`] — a position such as `111` or `111A`
 //! - [`Chain`] — chain type (`IGH`, `IGK`, `IGL`, `TRA`, `TRB`, `TRG`, `TRD`)
 //! - [`Scheme`] — numbering scheme (`IMGT`, `Kabat`, `Chothia`, `Martin` or `Aho`)
+//! - [`Method`] — numbering backend (`Alignment`, the `Anarcii*` methods with ANARCII's
+//!   rules after the model, or the `Burn*` methods using the model as a plain aligner)
 //! - [`Error`] — a setup mistake, such as an unknown chain name; [`SequenceError`] — a sequence
 //!   that couldn't be numbered
 //!
@@ -58,6 +66,7 @@
 //! - `cli` — the `immunum` command line (`cli` feature)
 //! - [`types`] — core domain types
 //! - [`error`] — error types
+//! - `anarcii` — the language-model numbering backend (`anarcii` feature)
 
 pub mod alignment;
 pub mod annotator;
@@ -66,12 +75,12 @@ pub mod numbering;
 pub mod scoring;
 pub mod types;
 
+#[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
+pub mod cli;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod io;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod validation;
-#[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
-pub mod cli;
 
 pub use numbering::aho;
 pub use numbering::chothia;
@@ -85,12 +94,48 @@ pub use annotator::{
 };
 pub use error::{Error, Result, SequenceError};
 pub use scoring::ScoringMatrix;
-pub use types::{scheme_supports_chain, Chain, Insertion, NumberingRule, Position, Region, Scheme};
+pub use types::{
+    scheme_supports_chain, Chain, Insertion, Method, NumberingRule, Position, Region, Scheme,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{read_fasta, read_input, NumberedRecord, OutputFormat, Record, SegmentedRecord};
 #[cfg(not(target_arch = "wasm32"))]
 pub use validation::{load_validation_csv, validate_entry, ValidationEntry, ValidationResult};
+
+/// The ANARCII language-model numbering backend (`anarcii` feature)
+#[cfg(feature = "anarcii")]
+pub(crate) mod anarcii;
+
+/// The single-pass numbering model (`anarcii` feature): the NAT redesign of the
+/// ANARCII backend, one encoder pass and a monotonic read-off per sequence
+#[cfg(feature = "anarcii")]
+pub(crate) mod nat;
+
+/// Times the single-pass model's batched forward pass; for `examples/nat_gpu_bench.rs`.
+#[cfg(feature = "anarcii")]
+#[doc(hidden)]
+pub fn nat_forward_seconds(
+    sequences: &[String],
+    batch_size: usize,
+    repeats: usize,
+    cuda: bool,
+) -> f64 {
+    nat::time_forward(sequences, batch_size, repeats, cuda)
+}
+
+/// Times the single-pass model end to end, batched: the forward pass, then each sequence's
+/// Viterbi and post-processing. Returns the seconds and the number of numbered sequences.
+#[cfg(feature = "anarcii")]
+#[doc(hidden)]
+pub fn nat_end_to_end_seconds(
+    sequences: &[String],
+    batch_size: usize,
+    repeats: usize,
+    cuda: bool,
+) -> (f64, usize) {
+    nat::time_end_to_end(sequences, batch_size, repeats, cuda)
+}
 
 #[cfg(any(feature = "python", feature = "polars"))]
 mod python;

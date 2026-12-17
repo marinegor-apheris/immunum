@@ -39,6 +39,10 @@ Positions follow one of five schemes, all derived from the internal IMGT numberi
 
 How the schemes and their CDR definitions differ is explained in
 [Concepts](https://immunum.enpicom.com/concepts/).
+
+Chains can also be numbered with ports of the [ANARCII](https://github.com/oxpig/ANARCII) models
+instead of alignment, by choosing `method="anarcii_antibody"`. See
+[The ANARCII method](https://immunum.enpicom.com/usage/anarcii/).
 <!-- --8<-- [end:overview] -->
 
 <!-- --8<-- [start:install] -->
@@ -69,6 +73,7 @@ The npm package is built for Node.js. It ships its TypeScript types.
 ```bash
 cargo add immunum
 cargo add immunum --no-default-features   # the library without the CLI's dependencies
+cargo add immunum --features anarcii      # also with the ANARCII model, on Rust 1.95 or newer
 ```
 
 Rust 1.89 or newer. API reference: [docs.rs/immunum](https://docs.rs/immunum).

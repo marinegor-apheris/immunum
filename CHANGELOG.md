@@ -7,6 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The `nat` method numbers a sequence longer than 200 residues as the ANARCII package does: it cuts the sequence to one
+  slice of at most 200 residues, numbers it, and reports the domain's span in the whole sequence. The slice is chosen
+  by a Cys-5..25-Trp-50..80-Cys pattern (40 residues before the first Cys, 160 from it), its candidates scored by the
+  model, the first over a high score winning, else the first over a low one; with no such candidate, windows of 90
+  residues every 3 residues are scored the same way and the best decides (`anarcii_*` and `burn_*` do the same with
+  their own model's score). The `nat` score is the mean, over a stretch's residues, of the largest IMGT-position
+  logit; the thresholds, 6.5 and 5.25, are calibrated on the validation fixtures against constant domains and random
+  residues. Sequences up to 200 residues are numbered whole, as before. `number` and `number_many` no longer refuse
+  a `nat` sequence over 512 residues. `domains` numbers the slice and then searches the residues on each side of the
+  domain the same way (a side over 200 residues is cut to a slice again), so a long multi-domain sequence still gives
+  every domain it can find, in order; it no longer windows (128, 192 and 256 residues) over every part of the sequence.
+- Known limitation: `nat` scores its numbering against the chain's consensus, which a VNAR does not resemble, so a VNAR
+  gets confidence 0 and is refused at the default `min_confidence`. Use `min_confidence=0` for VNAR sequences.
+- The ANARCII and `burn_*` models decode sequences in padded batches on the GPU, and the `Annotator` has a batch call,
+  `number_many(sequences)`, for the explicit GPU methods only (`nat:gpu`, `anarcii_*:gpu`, `burn_*:gpu`): one result
+  per sequence, in order, an error result (not an exception) for a sequence that can't be numbered. Each row's
+  numbering equals the one-sequence numbering (padding is masked in the encoder's self-attention and the decoder's
+  cross-attention). A batch is at most 256 sequences sorted by length; the decoder keeps its tokens on the device and
+  reads them back once. Every other method (alignment, `nat`, `nat:cpu`, the CPU `anarcii_*` and `burn_*`) makes
+  `number_many` fail before any sequence is numbered: in Rust with `Error::NumberManyNeedsGpu`, in Python with
+  `immunum.Error` of kind `number_many_needs_gpu`. For one sequence use `number`; for many sequences on the CPU use the
+  Polars expression (`immunum.polars.number`). In Rust `number_many` returns a `Result` of the per-sequence results.
+- `:gpu` on an ANARCII or `burn_*` method name (`anarcii_antibody:gpu`, `burn_tcr_speed:gpu`, ...) runs its model on the
+  GPU (the first backend built: CUDA, Metal, ROCm or Vulkan). It is never chosen automatically, it is an error
+  (`device_unavailable`) before any sequence is numbered when there is no GPU, and a Polars expression refuses it
+  (rows already run in parallel on the cores). It pays off with `number_many`, not one sequence at a time.
+- The single-pass `nat` method runs on the CPU, always (`"nat:cpu"` is a synonym); `"nat:gpu"` runs it on the GPU
+  (CUDA, Metal, ROCm or Vulkan, whichever Burn finds first, enabled with the `cuda`, `metal`, `rocm` and `vulkan`
+  Cargo features; the Python package is built with `metal`). The GPU is never chosen automatically; `"nat:gpu"` is an
+  error (`device_unavailable`) before any sequence is numbered when there is no usable GPU, and a Polars expression
+  refuses it even when there is one (its rows already run in parallel on the cores, where a GPU does not help). The
+  CPU path uses Burn's SIMD kernels.
+- `number_many` of `nat:gpu` batches the `nat` model too: the sequences are sorted by length and run in padded batches
+  (at most 256, width rounded to a multiple of 8), the padding masked in the encoder's self-attention, each row's chain and
+  species slots right after its own `<EOS>`, one forward pass and one read-back of the logits per batch. Each row's
+  numbering equals the one-sequence numbering; a sequence that can't be numbered gets its own error.
+- More numbering methods: ports of ANARCII's models (Oxford Protein Informatics Group), which
+  number chains with trained weights instead of alignment. They are off by default and need the
+  `anarcii` Cargo feature and Rust 1.95 or newer; the Python package and the `immunum` command it
+  installs are built with them. Choose one with `method`: `Annotator(..., method="anarcii_antibody")`
+  in Python, the same on a Polars expression, `--method anarcii_antibody` on the command line and
+  `Annotator::with_method` in Rust. The documentation has a page for them, "The ANARCII method".
+  - Two families over the same five checkpoints — antibody, TCR and VNAR, in accuracy and speed
+    variants where ANARCII ships one (there is no VNAR speed model):
+    `anarcii_antibody`, `anarcii_antibody_speed`, `anarcii_tcr`, `anarcii_tcr_speed`,
+    `anarcii_vnar`, and the plain-aligner counterparts `burn_antibody`, `burn_antibody_speed`,
+    `burn_tcr`, `burn_tcr_speed`, `burn_vnar`. `anarcii`, `anarcii_legacy` and `burn` are aliases
+    of `anarcii_antibody`, `anarcii_antibody` and `burn_antibody`.
+  - The `anarcii_*` methods apply ANARCII's own rules after the model, so they refuse a sequence
+    exactly when the ANARCII package does, cut-off included (15 for the antibody models, 25 for
+    TCR, 24 for VNAR). The `burn_*` methods use the model only to align the sequence; immunum then
+    applies its numbering rules and its `min_confidence`, as it does after its own alignment.
+  - Each numbers only its checkpoint's chains (antibody: IGH, IGK, IGL; TCR: TRA, TRB, TRG, TRD;
+    VNAR: IGH) of at most 200 residues. On every antibody sequence of the validation data the
+    antibody accuracy model's chain, IMGT positions with insertion letters and numbered residues
+    equal what the ANARCII package gives, and its score is within 0.01 of the package's; the
+    other checkpoints are checked the same way against their goldens. Numbered against the
+    reference numberings of the validation data under IMGT, the antibody accuracy model gets
+    99.998% of the residues right, where alignment gets 99.995%, and numbers 99.93% of the
+    sequences exactly, where alignment numbers 99.79%.
+  - Their `confidence` is the model's score divided by 30, and at most 1. With the `burn_*`
+    methods, `min_confidence` applies to it as to any other confidence. With the `anarcii_*`
+    methods, a sequence that scores below its model's cut-off is refused whatever
+    `min_confidence` is.
+  - New error kinds. When an annotator is built: `invalid_method` (an unknown method name),
+    `unsupported_method_chain` (a method that uses the model, for a chain its checkpoint does
+    not number) and `method_unavailable` (a method that uses the model, in a build without the
+    feature). For a sequence: `sequence_too_long` (past the 200 residues) and `chain_mismatch`
+    (the model called a chain outside the annotator's chains). A sequence the model cannot number
+    gets `low_confidence`, with the model's reason and score in the message.
+  - The weights are embedded in the binary and redistributed under ANARCII's BSD-3-Clause
+    licence; the notice is in `resources/anarcii/LICENSE-ANARCII`.
+  - Burn is pinned to 0.22.1 and the model runs on its `flex` CPU backend. Unoptimised builds
+    compile the `gemm-f16` crate optimised (see `Cargo.toml`), because it assembles ARM
+    half-precision instructions that the assembler otherwise rejects on ARM64 processors
+    without half-precision arithmetic.
+  - `task test-anarcii` runs the tests of the feature, including the comparison with the ANARCII
+    package. `task benchmark-anarcii` measures both methods on the same sequences, `task
+    benchmark-anarcii-comparison` sets both against the ANARCII package on one core, and `task
+    benchmark-anarcii-accuracy` measures both against the reference numberings.
+
 ### Fixed
 - `immunum.polars.number` and `number_domains` use less memory. They no longer hold two strings per
   residue while a batch is numbered, so 100,000 sequences now peak at about 0.5 GB instead of 1.2 GB.

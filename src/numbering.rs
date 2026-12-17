@@ -19,7 +19,9 @@ use crate::kabat::{
 use crate::martin::{
     MARTIN_HEAVY_REGIONS, MARTIN_HEAVY_RULES, MARTIN_LIGHT_REGIONS, MARTIN_LIGHT_RULES,
 };
-use crate::types::{Chain, Insertion, NumberingRule, Position, Region, RegionDefinition, Scheme};
+use crate::types::{
+    Chain, Insertion, InsertionCode, NumberingRule, Position, Region, RegionDefinition, Scheme,
+};
 
 /// Region layout for a scheme and chain.
 ///
@@ -191,16 +193,16 @@ fn number_by_rules(consensus_positions: &[u8], rules: &[NumberingRule]) -> Vec<P
 fn number_with_offset(positions: &[u8], align_start: u8, num_start: u8) -> Vec<Position> {
     let mut result = Vec::with_capacity(positions.len());
     let mut last_align_pos: Option<u8> = None;
-    let mut insertion_count = 0u8;
+    let mut insertion_count = 0u8; // saturates at 255 insertions in one position
 
     for &pos in positions {
         if Some(pos) == last_align_pos {
             // Same position as previous = insertion
-            insertion_count += 1;
+            insertion_count = insertion_count.saturating_add(1);
             let dst_pos = pos.wrapping_sub(align_start).wrapping_add(num_start);
-            result.push(Position::with_insertion(
+            result.push(Position::with_insertion_code(
                 dst_pos,
-                (b'A' + insertion_count - 1) as char,
+                InsertionCode::from_index(usize::from(insertion_count) - 1),
             ));
         } else {
             // New position
@@ -246,7 +248,10 @@ pub fn number_with_rules(len: usize, rule: &NumberingRule) -> Vec<Position> {
                     result.push(Position::new(pos));
                     if pos == insertion_pos {
                         for i in 0..extra {
-                            result.push(Position::with_insertion(pos, (b'A' + i as u8) as char));
+                            result.push(Position::with_insertion_code(
+                                pos,
+                                InsertionCode::from_index(i.into()),
+                            ));
                         }
                     }
                 }
@@ -260,11 +265,17 @@ pub fn number_with_rules(len: usize, rule: &NumberingRule) -> Vec<Position> {
                         result.push(Position::new(pos));
                         // Left insertions: A, B, C...
                         for i in 0..insertions_left {
-                            result.push(Position::with_insertion(left, (b'A' + i as u8) as char));
+                            result.push(Position::with_insertion_code(
+                                left,
+                                InsertionCode::from_index(i.into()),
+                            ));
                         }
                         // Right insertions: ...B, A (reverse order)
                         for i in (0..insertions_right).rev() {
-                            result.push(Position::with_insertion(right, (b'A' + i as u8) as char));
+                            result.push(Position::with_insertion_code(
+                                right,
+                                InsertionCode::from_index(i.into()),
+                            ));
                         }
                     } else {
                         result.push(Position::new(pos));

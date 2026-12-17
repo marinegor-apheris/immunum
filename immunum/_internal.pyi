@@ -13,6 +13,7 @@ class _Annotator:
         chains: list[str],
         scheme: str,
         min_confidence: float | None = None,
+        method: str = "alignment",
     ) -> None:
         """Create an _Annotator for the given chains and numbering scheme.
 
@@ -26,9 +27,15 @@ class _Annotator:
                 TCR chains.
             min_confidence: Minimum confidence score (0.0–1.0) below which
                 sequences are treated as unrecognized.
+            method: Numbering backend: ``"alignment"``, the ``"anarcii_*"`` methods (ANARCII's
+            rules after the model) or the ``"burn_*"`` methods (the model as a plain aligner),
+            each with antibody, TCR and VNAR variants. ``"anarcii"``/``"anarcii_legacy"``
+            alias ``"anarcii_antibody"`` and ``"burn"`` aliases ``"burn_antibody"``.
+            ``"nat"`` is the single-pass model, on the CPU like ``"nat:cpu"``; ``"nat:gpu"`` runs it on the GPU.
         """
         ...
     def number(self, sequence: str): ...
+    def number_many(self, sequences: list[str]): ...
     def number_domains(self, sequence: str): ...
     def segment(self, sequence: str): ...
     def segment_domains(self, sequence: str): ...
