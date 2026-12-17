@@ -81,9 +81,10 @@ On the 146 failure-CSV sequences NAT numbers 141 and agrees with ANARCII at 0.94
 
 10,000 reads (`fixtures/SRR_HKL_10k.fasta`), best of two runs (one for the slowest rows). Polars rows use all cores;
 `number()` loop rows call `Annotator.number` once per sequence; `number_many` exists for the explicit `:gpu` methods
-only. Measured with the weights above (`min_confidence=0`).
+only. Measured with the weights above (`min_confidence=0`). The cpu and Metal rows ran on an Apple M5 (10 cores); the
+CUDA rows ran on a different machine, an NVIDIA RTX PRO 4500 Blackwell with 8 CPU cores.
 
-**Apple M5 (10 cores, Metal GPU).** All 7 chains (the ANARCII port covers antibody chains only):
+All 7 chains (the ANARCII port covers antibody chains only):
 
 | Engine | Model | Hardware | Time | Sequences per second |
 |---|---|---|---|---|
@@ -92,10 +93,14 @@ only. Measured with the weights above (`min_confidence=0`).
 | polars | nat | cpu | 5.36 s | 1,866 |
 | python (`number()` loop) | nat | cpu | 29.51 s | 339 |
 | python (`number_many`) | nat | gpu (Metal) | 4.31 s | 2,320 |
+| python (`number_many`) | nat | gpu (CUDA) | 2.28 s | 4,386 |
 | polars | anarcii port | cpu | 19.38 s | 516 |
 | python (`number()` loop) | anarcii port | cpu | 87.71 s | 114 |
 | python (`number_many`) | anarcii port | gpu (Metal) | 14.25 s | 702 |
+| python (`number_many`) | anarcii port | gpu (CUDA) | 6.35 s | 1,574 |
 | python, original package (batch 32) | anarcii original | cpu | 97.94 s | 102 |
+| python, original package (batch 32) | anarcii original | gpu (CUDA) | 78.93 s | 127 |
+| python, original package (batch 128) | anarcii original | gpu (CUDA) | 21.98 s | 455 |
 
 One chain (IGH only; the 4,878 heavy reads tiled to 10,000):
 
@@ -106,27 +111,12 @@ One chain (IGH only; the 4,878 heavy reads tiled to 10,000):
 | polars | nat | cpu | 6.44 s | 1,552 |
 | python (`number()` loop) | nat | cpu | 36.36 s | 275 |
 | python (`number_many`) | nat | gpu (Metal) | 4.94 s | 2,025 |
+| python (`number_many`) | nat | gpu (CUDA) | 2.48 s | 4,035 |
 | polars | anarcii port | cpu | 23.39 s | 428 |
 | python (`number()` loop) | anarcii port | cpu | 104.07 s | 96 |
 | python (`number_many`) | anarcii port | gpu (Metal) | 17.02 s | 588 |
-| python, original package (batch 32) | anarcii original | cpu | 120.27 s | 83 |
-
-**g7: NVIDIA RTX PRO 4500 Blackwell (32 GB), 8 CPU cores, `cuda` feature.** A different machine from the rows above,
-so compare the CUDA rows with each other. All 7 chains:
-
-| Engine | Model | Hardware | Time | Sequences per second |
-|---|---|---|---|---|
-| python (`number_many`) | nat | gpu (CUDA) | 2.28 s | 4,386 |
-| python (`number_many`) | anarcii port | gpu (CUDA) | 6.35 s | 1,574 |
-| python, original package (batch 32) | anarcii original | gpu (CUDA) | 78.93 s | 127 |
-| python, original package (batch 128) | anarcii original | gpu (CUDA) | 21.98 s | 455 |
-
-IGH only:
-
-| Engine | Model | Hardware | Time | Sequences per second |
-|---|---|---|---|---|
-| python (`number_many`) | nat | gpu (CUDA) | 2.48 s | 4,035 |
 | python (`number_many`) | anarcii port | gpu (CUDA) | 6.09 s | 1,642 |
+| python, original package (batch 32) | anarcii original | cpu | 120.27 s | 83 |
 | python, original package (batch 32) | anarcii original | gpu (CUDA) | 82.84 s | 121 |
 | python, original package (batch 128) | anarcii original | gpu (CUDA) | 22.98 s | 435 |
 
