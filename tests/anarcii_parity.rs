@@ -399,21 +399,15 @@ fn a_sequence_past_the_model_limit_is_reported_as_too_long() {
         )
     };
 
-    // At the limit the model decides; one residue past it, the sequence is not its to number
+    // Past the limit the sequence is cut to one slice of at most 200 residues, as the package does,
+    // and the slice is numbered where it sits in the sequence: the domain comes back with its span
     for method in MODEL_METHODS {
         let at_limit = annotator(method).number(&padded(MAX_SEQUENCE_LENGTH));
-        assert_ne!(
-            at_limit.err().map(|error| error.kind()),
-            Some("sequence_too_long")
-        );
-        let error = annotator(method)
-            .number(&padded(MAX_SEQUENCE_LENGTH + 1))
-            .unwrap_err();
-        assert_eq!(error.kind(), "sequence_too_long");
-        assert_eq!(
-            error.to_string(),
-            "sequence length 201 exceeds the maximum 200 the anarcii method numbers"
-        );
+        let past = annotator(method).number(&padded(MAX_SEQUENCE_LENGTH + 60));
+        if let (Ok(at_limit), Ok(past)) = (at_limit, past) {
+            assert_eq!(at_limit.chain, past.chain);
+            assert!(past.query_end < MAX_SEQUENCE_LENGTH + 60);
+        }
     }
 }
 

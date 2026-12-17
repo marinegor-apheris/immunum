@@ -115,7 +115,9 @@ fn families() -> Vec<(Method, &'static [Chain], &'static str)> {
 fn mixed_batch(golden: &str) -> Vec<String> {
     let mut sequences = golden_sequences(golden);
     sequences.push("QVQLVQ*".to_string());
-    sequences.push("A".repeat(250));
+    // Two domains in a row: past the context, so it is cut to a slice (the same one alone or batched)
+    let two = format!("{}{}", sequences[0], sequences[1]);
+    sequences.push(two);
     sequences.push("GSGSGSGSGSGSGSGSGSGSGSGSGSGS".to_string());
     sequences.push(String::new());
     sequences

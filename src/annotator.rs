@@ -393,7 +393,7 @@ impl Annotator {
         &self,
         sequences: &[&str],
     ) -> Vec<Result<NumberingResult, SequenceError>> {
-        use crate::anarcii::{align_many, number_many, MAX_SEQUENCE_LENGTH};
+        use crate::anarcii::{align_many, number_many, window, MAX_SEQUENCE_LENGTH};
 
         let method = self.method;
         let kind = method
@@ -406,23 +406,34 @@ impl Annotator {
         for (index, sequence) in sequences.iter().enumerate() {
             if let Err(error) = validate_sequence(sequence) {
                 results[index] = Some(Err(error));
-            } else if sequence.len() > MAX_SEQUENCE_LENGTH {
-                results[index] = Some(Err(SequenceError::SequenceTooLong {
-                    length: sequence.len(),
-                    maximum: MAX_SEQUENCE_LENGTH,
-                }));
             } else {
                 runnable.push(index);
             }
         }
-        let residues: Vec<&str> = runnable.iter().map(|&index| sequences[index]).collect();
+        // A sequence longer than the context is cut to one slice, as `number` does
+        let parts: Vec<Range<usize>> = runnable
+            .iter()
+            .map(|&index| {
+                let sequence = sequences[index];
+                if sequence.len() > MAX_SEQUENCE_LENGTH {
+                    window::slice_of(sequence, kind, method.model_device())
+                } else {
+                    0..sequence.len()
+                }
+            })
+            .collect();
+        let residues: Vec<&str> = runnable
+            .iter()
+            .zip(&parts)
+            .map(|(&index, part)| &sequences[index][part.clone()])
+            .collect();
         let device = method.model_device();
         let numberings = if method.uses_anarcii_rules() {
             number_many(&residues, kind, device)
         } else {
             align_many(&residues, kind, device)
         };
-        for (&index, numbering) in runnable.iter().zip(numberings) {
+        for ((&index, part), numbering) in runnable.iter().zip(parts).zip(numberings) {
             let sequence = sequences[index];
             results[index] = Some(
                 numbering
@@ -430,9 +441,7 @@ impl Annotator {
                         score: failure.score,
                         reason: failure.reason,
                     })
-                    .and_then(|numbering| {
-                        self.model_domain_from(sequence, 0..sequence.len(), numbering)
-                    })
+                    .and_then(|numbering| self.model_domain_from(sequence, part, numbering))
                     .and_then(|domain| {
                         if domain.confidence < self.min_confidence {
                             Err(SequenceError::LowConfidence {
