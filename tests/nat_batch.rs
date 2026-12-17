@@ -161,7 +161,7 @@ fn an_empty_batch_and_a_batch_of_one() {
 fn errors_come_back_per_sequence() {
     let annotator = annotator(Method::Nat, &ALL);
     let good = golden_sequences("anarcii_golden.jsonl").remove(0);
-    let long = "A".repeat(250);
+    let long = "A".repeat(600);
     let results = annotator.number_batch(&[&good, "QVQLVQ*", &long, "", &good]);
     assert!(results[0].is_ok() && results[4].is_ok());
     assert_eq!(

@@ -79,7 +79,7 @@
       "method": "Z",
       "min_confidence": null,
       "kind": "invalid_method",
-      "message": "unknown method 'Z' (options: Alignment/alignment, anarcii_antibody/anarcii/anarcii_legacy, anarcii_antibody_speed, anarcii_tcr, anarcii_tcr_speed, anarcii_vnar, burn_antibody/burn, burn_antibody_speed, burn_tcr, burn_tcr_speed, burn_vnar, nat, nat:cpu, nat:gpu)"
+      "message": "unknown method 'Z' (options: Alignment/alignment, anarcii_antibody/anarcii/anarcii_legacy, anarcii_antibody_speed, anarcii_tcr, anarcii_tcr_speed, anarcii_vnar, burn_antibody/burn, burn_antibody_speed, burn_tcr, burn_tcr_speed, burn_vnar, nat, nat:cpu, nat:gpu, anarcii_antibody:gpu, anarcii_antibody_speed:gpu, anarcii_tcr:gpu, anarcii_tcr_speed:gpu, anarcii_vnar:gpu, burn_antibody:gpu, burn_antibody_speed:gpu, burn_tcr:gpu, burn_tcr_speed:gpu, burn_vnar:gpu)"
     },
     {
       "chains": ["TRB"],
