@@ -334,28 +334,32 @@ CUDA rows with a larger batch were measured once, in a separate sweep, on the al
 largest power of two that ran for nat and the port (one batch of all 10,000 reads fails), and 2,048 the largest tried for
 the original package.
 
+Speed improvement is the time of the original ANARCII package at its default batch of 32 on the same kind of hardware (CPU
+or GPU) divided by the row's time; CPU rows are compared with the package on the CPU and CUDA rows with the package on
+CUDA. Metal rows have no baseline (the package was not run on Metal) and show n/a.
+
 All 7 chains' reads (the port numbers antibody chains):
 
-| Engine | Model | Hardware | Time | Sequences per second |
-|---|---|---|---|---|
-| polars | anarcii port | cpu | 19.38 s | 516 |
-| python (`number()` loop) | anarcii port | cpu | 87.71 s | 114 |
-| python (`number_many`) | anarcii port | gpu (Metal) | 14.25 s | 702 |
-| python (`number_many`, batch 256, the default) | anarcii port | gpu (CUDA) | 6.35 s | 1,574 |
-| python (`number_many`, batch 8,192) | anarcii port | gpu (CUDA) | 3.27 s | 3,058 |
-| python, original package (batch 32) | anarcii original | cpu | 97.94 s | 102 |
-| python, original package (batch 32) | anarcii original | gpu (CUDA) | 78.93 s | 127 |
-| python, original package (batch 128) | anarcii original | gpu (CUDA) | 21.98 s | 455 |
-| python, original package (batch 2,048) | anarcii original | gpu (CUDA) | 8.29 s | 1,206 |
+| Engine | Model | Hardware | Time | Sequences per second | Speed improvement |
+|---|---|---|---|---|---|
+| polars | anarcii port | cpu | 19.38 s | 516 | 5.1x |
+| python (`number()` loop) | anarcii port | cpu | 87.71 s | 114 | 1.1x |
+| python (`number_many`) | anarcii port | gpu (Metal) | 14.25 s | 702 | n/a |
+| python (`number_many`, batch 256, the default) | anarcii port | gpu (CUDA) | 6.35 s | 1,574 | 12.4x |
+| python (`number_many`, batch 8,192) | anarcii port | gpu (CUDA) | 3.27 s | 3,058 | 24.1x |
+| python, original package (batch 32) | anarcii original | cpu | 97.94 s | 102 | 1.0x (baseline) |
+| python, original package (batch 32) | anarcii original | gpu (CUDA) | 78.93 s | 127 | 1.0x (baseline) |
+| python, original package (batch 128) | anarcii original | gpu (CUDA) | 21.98 s | 455 | 3.6x |
+| python, original package (batch 2,048) | anarcii original | gpu (CUDA) | 8.29 s | 1,206 | 9.5x |
 
 IGH only (the 4,878 heavy reads tiled to 10,000):
 
-| Engine | Model | Hardware | Time | Sequences per second |
-|---|---|---|---|---|
-| polars | anarcii port | cpu | 23.39 s | 428 |
-| python (`number()` loop) | anarcii port | cpu | 104.07 s | 96 |
-| python (`number_many`) | anarcii port | gpu (Metal) | 17.02 s | 588 |
-| python (`number_many`, batch 256, the default) | anarcii port | gpu (CUDA) | 6.09 s | 1,642 |
-| python, original package (batch 32) | anarcii original | cpu | 120.27 s | 83 |
-| python, original package (batch 32) | anarcii original | gpu (CUDA) | 82.84 s | 121 |
-| python, original package (batch 128) | anarcii original | gpu (CUDA) | 22.98 s | 435 |
+| Engine | Model | Hardware | Time | Sequences per second | Speed improvement |
+|---|---|---|---|---|---|
+| polars | anarcii port | cpu | 23.39 s | 428 | 5.1x |
+| python (`number()` loop) | anarcii port | cpu | 104.07 s | 96 | 1.2x |
+| python (`number_many`) | anarcii port | gpu (Metal) | 17.02 s | 588 | n/a |
+| python (`number_many`, batch 256, the default) | anarcii port | gpu (CUDA) | 6.09 s | 1,642 | 13.6x |
+| python, original package (batch 32) | anarcii original | cpu | 120.27 s | 83 | 1.0x (baseline) |
+| python, original package (batch 32) | anarcii original | gpu (CUDA) | 82.84 s | 121 | 1.0x (baseline) |
+| python, original package (batch 128) | anarcii original | gpu (CUDA) | 22.98 s | 435 | 3.6x |
