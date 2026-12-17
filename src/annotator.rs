@@ -3,7 +3,7 @@ use std::cell::RefCell;
 
 /// The sizes of the windows `nat` numbers a long sequence in
 #[cfg(feature = "anarcii")]
-const NAT_WINDOWS: [usize; 3] = [160, 200, 256];
+const NAT_WINDOWS: [usize; 3] = [128, 192, 256];
 /// How far apart the windows of each size start
 #[cfg(feature = "anarcii")]
 const NAT_STRIDE: usize = 32;
@@ -512,7 +512,7 @@ impl Annotator {
         }
         let best = self.best_domain(sequence)?;
         let best_length = best.query_end + 1 - best.query_start;
-        let mut domains = self.search_part(sequence, best, 0..sequence.len());
+        let mut domains = self.search_part(sequence, best, 0..sequence.len(), self.min_confidence);
         if domains.is_empty() {
             return Err(SequenceError::DomainTooShort {
                 length: best_length,
@@ -528,7 +528,13 @@ impl Annotator {
 
     // Every confident alignment found in `part`, whose best alignment is `best`, with the part of the
     // sequence each was the best of; see `domains`.
-    fn search_part(&self, sequence: &str, best: Domain, part: Range<usize>) -> Vec<Domain> {
+    fn search_part(
+        &self,
+        sequence: &str,
+        best: Domain,
+        part: Range<usize>,
+        minimum: f32,
+    ) -> Vec<Domain> {
         let mut found = vec![(best, part)];
         let mut domains = Vec::new();
         while let Some((domain, part)) = found.pop() {
@@ -539,13 +545,13 @@ impl Annotator {
                 if side.len() >= MIN_SEQUENCE_LENGTH {
                     // A side the model can't number simply holds no domain
                     if let Ok(next) = self.aligned_domain(sequence, side.clone()) {
-                        if next.confidence >= self.min_confidence {
+                        if next.confidence >= minimum {
                             found.push((next, side));
                         }
                     }
                 }
             }
-            if domain.confidence >= self.min_confidence
+            if domain.confidence >= minimum
                 && domain.query_end + 1 - domain.query_start >= MIN_SEQUENCE_LENGTH
             {
                 domains.push(domain);
@@ -607,7 +613,7 @@ impl Annotator {
                             threshold: self.min_confidence,
                         });
                     }
-                    for domain in self.search_part(sequence, best, part.clone()) {
+                    for domain in self.search_part(sequence, best, part.clone(), 0.0) {
                         let cut_left = part.start > 0 && domain.query_start == part.start;
                         let cut_right =
                             part.end < sequence.len() && domain.query_end + 1 == part.end;
@@ -621,20 +627,33 @@ impl Annotator {
                 }
             }
         }
-        // A domain overlapping a kept one is the same domain seen from another window, or a worse
-        // reading of the same residues.
-        // The best-supported first: confidence times residues numbered, so a complete domain beats a
-        // fragment of it that a window's edge cut, and a window's clean reading beats its cut one.
+        // Which of the overlapping readings the sequence is numbered by is the model's call, not
+        // the annotator's confidence: that scores a numbering against the chain's consensus, which
+        // a domain unlike it (a VNAR) fails whole while a fragment of it passes. A reading is
+        // supported by the model's score times the residues it numbers, so a complete domain beats
+        // the fragments of it, and the set of non-overlapping readings with the most support is
+        // kept (weighted interval scheduling). The confidence is applied to what was kept, below.
         let support = |domain: &Domain| {
-            domain.confidence * (domain.query_end + 1 - domain.query_start) as f32
+            domain.model_score.max(0.0) * (domain.query_end + 1 - domain.query_start) as f32
         };
-        candidates.sort_by(|a, b| support(b).total_cmp(&support(a)));
+        candidates.sort_by_key(|domain| (domain.query_end, domain.query_start));
+        // best[i]: the most support among the first i candidates; before[i]: how many of them
+        // end before candidate i starts
+        let mut best = vec![0.0f32; candidates.len() + 1];
+        let mut before = Vec::with_capacity(candidates.len());
+        for (i, domain) in candidates.iter().enumerate() {
+            let count = candidates[..i].partition_point(|other| other.query_end < domain.query_start);
+            before.push(count);
+            best[i + 1] = best[i].max(best[count] + support(domain));
+        }
         let mut kept: Vec<Domain> = Vec::new();
-        for domain in candidates {
-            if kept.iter().all(|other| {
-                domain.query_end < other.query_start || other.query_end < domain.query_start
-            }) {
-                kept.push(domain);
+        let mut i = candidates.len();
+        while i > 0 {
+            if best[i] > best[i - 1] {
+                kept.push(candidates[i - 1].clone());
+                i = before[i - 1];
+            } else {
+                i -= 1;
             }
         }
         // A window holding a cut fragment beside a whole domain can read them as one muddle, and so
@@ -651,7 +670,7 @@ impl Annotator {
             for gap in edges.chunks(2).map(|pair| pair[0]..pair[1]) {
                 if gap.len() >= MIN_SEQUENCE_LENGTH && gap.len() <= window {
                     if let Ok(best) = self.aligned_domain(sequence, gap.clone()) {
-                        kept.extend(self.search_part(sequence, best, gap));
+                        kept.extend(self.search_part(sequence, best, gap, 0.0));
                     }
                 }
             }
@@ -659,6 +678,8 @@ impl Annotator {
                 break;
             }
         }
+        // Only now the annotator's confidence: a reading it doesn't accept is no domain
+        kept.retain(|domain| domain.confidence >= self.min_confidence);
         if kept.is_empty() {
             return Err(first_error.unwrap_or(SequenceError::DomainTooShort {
                 length: 0,
@@ -815,7 +836,8 @@ impl Annotator {
             part.start + numbering.query_end,
             numbering.states,
             sequence.len(),
-        ))
+        )
+        .with_model_score(numbering.score))
     }
 
     // Only a deserialized annotator from a build with the feature can get here
@@ -861,6 +883,9 @@ impl Annotator {
 pub struct Domain {
     chain: Chain,
     confidence: f32,
+    // The model's own score of the numbering (the mean top logit; 0 for an alignment): what the
+    // windowed search ranks readings by, before `confidence` is applied
+    model_score: f32,
     query_start: usize,
     query_end: usize,
     cons_start: usize,
@@ -883,6 +908,7 @@ impl Domain {
         Self {
             chain,
             confidence,
+            model_score: 0.0,
             query_start: offset + alignment.query_start,
             query_end: offset + alignment.query_end,
             cons_start: alignment.cons_start as usize,
@@ -914,6 +940,7 @@ impl Domain {
         Self {
             chain,
             confidence,
+            model_score: 0.0,
             query_start,
             query_end,
             cons_start,
@@ -921,6 +948,12 @@ impl Domain {
             states,
             tail_limit,
         }
+    }
+
+    #[cfg_attr(not(feature = "anarcii"), allow(dead_code))]
+    pub(crate) fn with_model_score(mut self, model_score: f32) -> Self {
+        self.model_score = model_score;
+        self
     }
 
     pub fn chain(&self) -> Chain {
