@@ -20,7 +20,8 @@
 //! plus raw float32 blob the ANARCII checkpoints use.
 
 mod decode;
-pub(crate) use decode::{time_end_to_end, time_forward};
+pub(crate) mod window;
+pub(crate) use decode::{time_end_to_end, time_forward, window_scores};
 mod model;
 mod weights;
 pub(crate) use weights::{device_of, gpu_status, max_residues, NatDevice};
@@ -40,7 +41,6 @@ pub(crate) const SKIP: u16 = 3;
 /// The first id of the IMGT positions: position `p` has id `POSITIONS + p - 1`.
 pub(crate) const POSITIONS: u16 = 4;
 /// The last id of the IMGT positions, position 128.
-#[cfg(test)]
 pub(crate) const LAST_POSITION: u16 = 131;
 /// The id of the insertion token, whose runs post-processing expands into IMGT's
 /// 111.1-style labels.
