@@ -330,6 +330,9 @@ in the source distribution, and `scripts/export_anarcii_weights.py` converts the
 `number()` loop rows call `Annotator.number` once per sequence; `number_many` exists for the explicit `:gpu` methods
 only. Measured with the weights above (`min_confidence=0`). The cpu and Metal rows ran on an Apple M5 (10 cores); the
 CUDA rows ran on a different machine, an NVIDIA RTX PRO 4500 Blackwell with 8 CPU cores.
+CUDA rows with a larger batch were measured once, in a separate sweep, on the all-chains reads only; 8,192 is the
+largest power of two that ran for nat and the port (one batch of all 10,000 reads fails), and 2,048 the largest tried for
+the original package.
 
 All 7 chains' reads (the port numbers antibody chains):
 
@@ -338,10 +341,12 @@ All 7 chains' reads (the port numbers antibody chains):
 | polars | anarcii port | cpu | 19.38 s | 516 |
 | python (`number()` loop) | anarcii port | cpu | 87.71 s | 114 |
 | python (`number_many`) | anarcii port | gpu (Metal) | 14.25 s | 702 |
-| python (`number_many`) | anarcii port | gpu (CUDA) | 6.35 s | 1,574 |
+| python (`number_many`, batch 256, the default) | anarcii port | gpu (CUDA) | 6.35 s | 1,574 |
+| python (`number_many`, batch 8,192) | anarcii port | gpu (CUDA) | 3.27 s | 3,058 |
 | python, original package (batch 32) | anarcii original | cpu | 97.94 s | 102 |
 | python, original package (batch 32) | anarcii original | gpu (CUDA) | 78.93 s | 127 |
 | python, original package (batch 128) | anarcii original | gpu (CUDA) | 21.98 s | 455 |
+| python, original package (batch 2,048) | anarcii original | gpu (CUDA) | 8.29 s | 1,206 |
 
 IGH only (the 4,878 heavy reads tiled to 10,000):
 
@@ -350,7 +355,7 @@ IGH only (the 4,878 heavy reads tiled to 10,000):
 | polars | anarcii port | cpu | 23.39 s | 428 |
 | python (`number()` loop) | anarcii port | cpu | 104.07 s | 96 |
 | python (`number_many`) | anarcii port | gpu (Metal) | 17.02 s | 588 |
-| python (`number_many`) | anarcii port | gpu (CUDA) | 6.09 s | 1,642 |
+| python (`number_many`, batch 256, the default) | anarcii port | gpu (CUDA) | 6.09 s | 1,642 |
 | python, original package (batch 32) | anarcii original | cpu | 120.27 s | 83 |
 | python, original package (batch 32) | anarcii original | gpu (CUDA) | 82.84 s | 121 |
 | python, original package (batch 128) | anarcii original | gpu (CUDA) | 22.98 s | 435 |
