@@ -284,30 +284,46 @@ impl Annotator {
         Ok(self.best_domain(sequence)?.numbered_as(self.scheme))
     }
 
-    /// Number many sequences with this annotator's [`Method`], one result per sequence, in the
-    /// order given: each is what [`Annotator::number`] returns for that sequence, an error
-    /// included. A sequence that can't be numbered doesn't stop the others.
+    /// Number many sequences together on the GPU, one result per sequence, in the order given:
+    /// each is what [`Annotator::number`] returns for that sequence, an error included. A
+    /// sequence that can't be numbered doesn't stop the others.
     ///
-    /// For the ANARCII and `burn_*` models the sequences are decoded together in padded batches,
-    /// sorted by length so the padding stays small, which is what makes the `:gpu` methods pay
-    /// off: the GPU is slow on one sequence and fast on many. Any other method numbers one
-    /// sequence after the other.
-    pub fn number_many(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
-        #[cfg(feature = "anarcii")]
-        if self.method.uses_model() {
-            return if self.method.is_nat() {
-                self.number_many_nat(sequences)
-            } else {
-                self.number_many_with_model(sequences)
-            };
+    /// Only the explicit GPU methods (`nat:gpu`, `anarcii_*:gpu`, `burn_*:gpu`) have a batched
+    /// call: the sequences are decoded in padded batches sorted by length, which is what the GPU
+    /// is fast at. For any other method this is an
+    /// [`Error::NumberManyNeedsGpu`], returned before any sequence is numbered: number one
+    /// sequence with [`number`](Self::number), and many on the CPU with the Polars expression.
+    pub fn number_many(
+        &self,
+        sequences: &[&str],
+    ) -> Result<Vec<Result<NumberingResult, SequenceError>>> {
+        if !(self.method.is_gpu_model() || self.method == Method::NatGpu) {
+            return Err(Error::NumberManyNeedsGpu {
+                method: self.method,
+            });
         }
-        sequences
-            .iter()
-            .map(|sequence| self.number(sequence))
-            .collect()
+        #[cfg(feature = "anarcii")]
+        return Ok(self.number_batch(sequences));
+        #[cfg(not(feature = "anarcii"))]
+        Err(Error::MethodUnavailable {
+            method: self.method,
+        })
     }
 
-    /// [`number_many`](Self::number_many) for the `nat` models: the sequences that fit the
+    /// The batched decode behind [`number_many`](Self::number_many), on whichever device this
+    /// annotator's method runs, with no check of the method. It exists so tests can compare the
+    /// batched decode against single-sequence numbering on the CPU; it is not a public interface.
+    #[doc(hidden)]
+    #[cfg(feature = "anarcii")]
+    pub fn number_batch(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
+        if self.method.is_nat() {
+            self.number_many_nat(sequences)
+        } else {
+            self.number_many_with_model(sequences)
+        }
+    }
+
+    /// [`number_batch`](Self::number_batch) for the `nat` models: the sequences that fit the
     /// model run together in padded batches, then each gets the steps `number` takes.
     #[cfg(feature = "anarcii")]
     fn number_many_nat(&self, sequences: &[&str]) -> Vec<Result<NumberingResult, SequenceError>> {
@@ -363,7 +379,7 @@ impl Annotator {
             .collect()
     }
 
-    /// [`number_many`](Self::number_many) for the ANARCII and `burn_*` models: the batched model
+    /// [`number_batch`](Self::number_batch) for the ANARCII and `burn_*` models: the batched model
     /// run, then the same steps [`number`](Self::number) takes for each sequence.
     #[cfg(feature = "anarcii")]
     fn number_many_with_model(

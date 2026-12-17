@@ -231,7 +231,7 @@ class Annotator:
             The single-pass ``"nat"`` model numbers every chain in one pass. ``"nat"`` always
             runs on the CPU (``"nat:cpu"`` is a synonym); the GPU (CUDA, Metal, ROCm or Vulkan,
             whichever the build has and Burn finds first) is used only by ``"nat:gpu"``, which
-            pays off with `number_many`. It raises ``immunum.Error`` with ``kind``
+            is for `number_many`. It raises ``immunum.Error`` with ``kind``
             ``"device_unavailable"`` when there is no GPU, before any sequence is numbered, and
             a Polars expression raises it even when there is one, since its rows already run on
             every core.
@@ -239,8 +239,8 @@ class Annotator:
             (``"anarcii_antibody:gpu"``, ``"burn_tcr_speed:gpu"``) to run its model on the GPU
             (CUDA, Metal, ROCm or Vulkan, whichever the build has). The GPU is never chosen
             automatically, only by this suffix, and it pays off only for many sequences
-            numbered together with `number_many`: one sequence is slower on a GPU than on the
-            CPU. The same ``immunum.Error`` with ``kind`` ``"device_unavailable"`` is raised
+            numbered together with `number_many` (only the ``:gpu`` methods have it): one
+            sequence is slower on a GPU than on the CPU. The same ``immunum.Error`` with ``kind`` ``"device_unavailable"`` is raised
             when there is no GPU, and a Polars expression raises it for every ``:gpu`` method of
             these families, since its rows already run on every core.
             They read at most 200 residues: a longer sequence gets ``error_kind``
@@ -254,7 +254,8 @@ class Annotator:
             ``"unsupported_chain"`` (a non-IMGT scheme for TCR chains),
             ``"unsupported_method_chain"`` (a method that uses the model, for TCR
             chains), ``"method_unavailable"`` (a method that uses the model, in a build
-            without the feature), ``"device_unavailable"`` (``"nat:gpu"`` with no usable GPU)
+            without the feature), ``"device_unavailable"`` (``"nat:gpu"`` with no usable GPU),
+            ``"number_many_needs_gpu"`` (`number_many` on a method without ``:gpu``)
             or ``"invalid_min_confidence"``.
     """
 
@@ -292,11 +293,15 @@ class Annotator:
         ``error`` and ``error_kind`` set for a sequence that can't be numbered: one bad
         sequence does not raise for the whole list.
 
-        The ``"anarcii_*"``, ``"burn_*"`` and ``"nat"`` methods decode the sequences together in
-        padded batches (sorted by length, at most 16 at a time on the CPU and 256 on the GPU),
-        which is much faster per sequence on a GPU (``"anarcii_antibody:gpu"``, ``"nat:gpu"``):
-        a GPU takes about as long for 100 sequences as for one. On the CPU the gain is
-        modest. Every other method numbers the sequences one after the other.
+        This is the batch call of the GPU, and only the explicit GPU methods have it:
+        ``"nat:gpu"``, ``"anarcii_*:gpu"`` and ``"burn_*:gpu"``. The sequences are decoded
+        together in padded batches (sorted by length, at most 256 at a time), which is much
+        faster per sequence than one at a time: a GPU takes about as long for 100 sequences as
+        for one. For any other method (alignment, ``"nat"``, ``"nat:cpu"``, the CPU
+        ``"anarcii_*"`` and ``"burn_*"``) it raises ``immunum.Error`` with ``kind``
+        ``"number_many_needs_gpu"`` before numbering anything: for one sequence use `number`,
+        and for many sequences on the CPU use the Polars expression
+        (``immunum.polars.number``).
 
         ```python
         from immunum import Annotator
@@ -312,6 +317,10 @@ class Annotator:
 
         Returns:
             A list of `NumberingResult`, one per sequence, in the order given.
+
+        Raises:
+            immunum.Error: With ``kind`` ``"number_many_needs_gpu"`` for a method that is
+                not a ``:gpu`` method.
         """
         return [
             NumberingResult(**result)

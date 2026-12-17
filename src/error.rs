@@ -47,6 +47,15 @@ pub enum Error {
     #[error("{method} method needs a GPU, but none can be used: {reason}")]
     DeviceUnavailable { method: Method, reason: String },
 
+    /// `number_many` asked of a method that is not a GPU method
+    #[error(
+        "`number_many` is for the GPU methods ({gpu}), and {method} runs on the CPU: for one \
+         sequence use `number()`, and for many sequences on the CPU use the Polars expression \
+         (`immunum.polars.number`)",
+        gpu = method.gpu_hint()
+    )]
+    NumberManyNeedsGpu { method: Method },
+
     /// A method that cannot number one of the configured chains
     #[error("{method} method only supported for {chains} chains, not {chain:?}", chains = method.chain_description())]
     UnsupportedMethodChain { method: Method, chain: Chain },
@@ -79,6 +88,7 @@ impl Error {
             Error::MethodUnavailable { .. } => "method_unavailable",
             Error::UnsupportedMethodChain { .. } => "unsupported_method_chain",
             Error::DeviceUnavailable { .. } => "device_unavailable",
+            Error::NumberManyNeedsGpu { .. } => "number_many_needs_gpu",
             Error::InvalidMinConfidence(_) => "invalid_min_confidence",
             Error::InvalidPosition(_) => "invalid_position",
             Error::WrongSequence { .. } => "wrong_sequence",

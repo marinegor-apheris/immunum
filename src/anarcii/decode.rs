@@ -94,20 +94,14 @@ pub(crate) fn align_many(
 type Postprocessing =
     fn(&[u16], &[u16], &[f32], ModelKind) -> Result<postprocess::Numbering, Failure>;
 
-/// The most sequences one batch holds. On the GPU a bigger batch is cheaper per sequence all
-/// the way up (the steps are launch-bound); on the CPU the matrix products have no more to
-/// gain once they fill a core's vector units, and the cost of padding grows.
-fn max_batch(on: NatDevice) -> usize {
-    match on {
-        NatDevice::Cpu => 16,
-        NatDevice::Gpu => 256,
-    }
-}
+/// The most sequences one batch holds: on the GPU a bigger batch is cheaper per sequence all
+/// the way up (the steps are launch-bound).
+const MAX_BATCH: usize = 256;
 
 /// What `run` and `align` share: the model's tokens for every sequence, turned into numberings
 /// by `postprocessing`.
 ///
-/// The sequences are decoded sorted by length, in batches of at most [`max_batch`], so each
+/// The sequences are decoded sorted by length, in batches of at most [`MAX_BATCH`], so each
 /// batch pads little; the results come back in the order of `sequences`.
 fn number_many(
     sequences: &[&str],
@@ -134,7 +128,7 @@ fn number_many(
         let model = model(kind, on);
         // Stable, so equal lengths keep their order
         todo.sort_by_key(|&index| sequences[index].len());
-        for chunk in todo.chunks(max_batch(on)) {
+        for chunk in todo.chunks(MAX_BATCH) {
             // The input ids, `[<SOS>, residues..., <EOS>]`.
             let sources: Vec<Vec<u16>> = chunk
                 .iter()

@@ -286,21 +286,15 @@ pub(crate) fn align(sequence: &str, options: &NatOptions) -> Result<NatNumbering
     number_from_logits(&src, &logits, options)
 }
 
-/// The most sequences one batch holds: on the CPU the matrix products gain nothing more once
-/// they fill a core's vector units while the padding keeps growing; on the GPU a bigger
-/// batch is cheaper per sequence.
-fn max_batch(on: NatDevice) -> usize {
-    match on {
-        NatDevice::Cpu => 16,
-        NatDevice::Gpu => 256,
-    }
-}
+/// The most sequences one batch holds: on the GPU a bigger batch is cheaper per sequence all
+/// the way up (the steps are launch-bound).
+const MAX_BATCH: usize = 256;
 
 /// [`align`] for many sequences at once: one result per sequence, in order, each the numbering
 /// the sequence gets alone, an error included.
 ///
 /// The sequences that fit the model's context run sorted by length, in batches of at most
-/// [`max_batch`], each padded with `<PAD>` to one width (the key padding masked in the encoder)
+/// [`MAX_BATCH`], each padded with `<PAD>` to one width (the key padding masked in the encoder)
 /// and run as one forward pass whose logits come back in one read. On the GPU the width rounds
 /// up to a multiple of 8 and the rows to a power of two, so the backend sees few distinct shapes.
 pub(crate) fn align_many(
@@ -327,7 +321,7 @@ pub(crate) fn align_many(
         let model = weights::model(on);
         // Stable, so equal lengths keep their order
         todo.sort_by_key(|&index| sequences[index].len());
-        for chunk in todo.chunks(max_batch(on)) {
+        for chunk in todo.chunks(MAX_BATCH) {
             let sources: Vec<Vec<u16>> = chunk
                 .iter()
                 .map(|&index| encode(sequences[index]))

@@ -1,6 +1,7 @@
 //! Batched `nat` numbering against numbering one sequence at a time, and the GPU against the CPU.
 //!
-//! `Annotator::number_many` runs the sequences of a batch together, padded to one width with the
+//! `Annotator::number_batch` (the batched decode behind the GPU-only `number_many`, run here on the
+//! CPU) runs the sequences of a batch together, padded to one width with the
 //! padding masked in the encoder. Every row must come out as the sequence alone does. Confidences
 //! may differ in the last float digits, so they are compared with a tolerance.
 
@@ -107,7 +108,7 @@ fn mixed_batch() -> Vec<String> {
 
 fn check_batch(annotator: &Annotator, label: &str, sequences: &[String]) {
     let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
-    let batched = annotator.number_many(&refs);
+    let batched = annotator.number_batch(&refs);
     assert_eq!(batched.len(), sequences.len(), "{label}");
     for (sequence, batched) in sequences.iter().zip(&batched) {
         assert_same(label, sequence, &annotator.number(sequence), batched);
@@ -135,8 +136,8 @@ fn a_batch_keeps_the_order_whatever_the_lengths() {
     let forward: Vec<&str> = sequences.iter().map(String::as_str).collect();
     let backward: Vec<&str> = reversed.iter().map(String::as_str).collect();
     let (a, b) = (
-        annotator.number_many(&forward),
-        annotator.number_many(&backward),
+        annotator.number_batch(&forward),
+        annotator.number_batch(&backward),
     );
     for (index, sequence) in sequences.iter().enumerate() {
         assert_same(
@@ -151,7 +152,7 @@ fn a_batch_keeps_the_order_whatever_the_lengths() {
 #[test]
 fn an_empty_batch_and_a_batch_of_one() {
     let annotator = annotator(Method::Nat, &ALL);
-    assert!(annotator.number_many(&[]).is_empty());
+    assert!(annotator.number_batch(&[]).is_empty());
     let sequence = golden_sequences("anarcii_golden.jsonl").remove(0);
     check_batch(&annotator, "one", &[sequence]);
 }
@@ -161,7 +162,7 @@ fn errors_come_back_per_sequence() {
     let annotator = annotator(Method::Nat, &ALL);
     let good = golden_sequences("anarcii_golden.jsonl").remove(0);
     let long = "A".repeat(250);
-    let results = annotator.number_many(&[&good, "QVQLVQ*", &long, "", &good]);
+    let results = annotator.number_batch(&[&good, "QVQLVQ*", &long, "", &good]);
     assert!(results[0].is_ok() && results[4].is_ok());
     assert_eq!(
         results[1].as_ref().err().unwrap().kind(),
@@ -176,7 +177,7 @@ fn errors_come_back_per_sequence() {
 
 #[test]
 fn the_validation_sets_number_alike_in_batches() {
-    // More sequences than one CPU batch holds, so several chunks run
+    // Many sequences in one batch
     for file in ["ab_H_imgt.csv", "ab_K_imgt.csv", "tcr_B_imgt.csv"] {
         check_batch(
             &annotator(Method::Nat, &ALL),
@@ -200,8 +201,8 @@ fn the_gpu_numbers_like_the_cpu_or_refuses_up_front() {
             let mut sequences = mixed_batch();
             sequences.extend(validation_sequences("ab_H_imgt.csv", 40));
             let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
-            let on_cpu = cpu.number_many(&refs);
-            let on_gpu = gpu.number_many(&refs);
+            let on_cpu = cpu.number_batch(&refs);
+            let on_gpu = gpu.number_many(&refs).unwrap();
             for ((sequence, a), b) in sequences.iter().zip(&on_cpu).zip(&on_gpu) {
                 assert_same("nat:gpu", sequence, a, b);
             }
@@ -215,4 +216,37 @@ fn the_gpu_numbers_like_the_cpu_or_refuses_up_front() {
             }
         }
     }
+}
+
+/// `number_many` is for the GPU methods: `nat` and `nat:cpu` refuse it up front.
+#[test]
+fn number_many_refuses_the_cpu_methods_up_front() {
+    for method in [Method::Nat, Method::NatCpu] {
+        let error = annotator(method, &ALL)
+            .number_many(&["QVQLVQSGAEVKKPGASVKVSCKASGYTFTSYYMHWVRQAPGQGLEWMGIINPSGGSTSYAQKFQG"])
+            .expect_err(method.name());
+        assert_eq!(error.kind(), "number_many_needs_gpu");
+        let text = error.to_string();
+        assert!(
+            text.contains("`number_many` is for the GPU methods (`nat:gpu`)"),
+            "{text}"
+        );
+        assert!(text.contains("number()"), "{text}");
+        assert!(text.contains("immunum.polars.number"), "{text}");
+    }
+}
+
+/// `nat:gpu` `number_many` numbers like `number`, per-sequence errors included.
+#[test]
+fn nat_gpu_number_many_equals_number() {
+    let Ok(gpu) = Annotator::with_method(&ALL, Scheme::IMGT, Some(0.0), Method::NatGpu) else {
+        return; // no GPU here
+    };
+    let sequences = mixed_batch();
+    let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
+    let many = gpu.number_many(&refs).unwrap();
+    for (sequence, got) in sequences.iter().zip(&many).take(24) {
+        assert_same("nat:gpu", sequence, &gpu.number(sequence), got);
+    }
+    assert_eq!(many.len(), sequences.len());
 }

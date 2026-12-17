@@ -55,7 +55,7 @@ print(result.query_start, result.query_end)  # 0 121: the numbered residues, 0-b
 
 ## Many sequences
 
-`number_many` numbers a list and returns one result per sequence, in order. A sequence that can't be numbered gets a
+With a `:gpu` method, `number_many` numbers a list and returns one result per sequence, in order. A sequence that can't be numbered gets a
 result with `error` set, as with `number`; the call itself doesn't raise for it:
 
 ```python
@@ -63,8 +63,11 @@ results = annotator.number_many([heavy, kappa, "not a sequence"])
 print([r.chain for r in results])  # ['H', 'K', None]
 ```
 
-With the ANARCII models and the `nat` model the sequences are decoded together in padded batches, which is what makes
-the GPU (`"nat:gpu"`, [the ANARCII `:gpu` methods](anarcii.md#on-the-gpu)) worthwhile.
+`number_many` is the batch call of the GPU and exists only for the explicit GPU methods (`"nat:gpu"`,
+[the ANARCII `:gpu` methods](anarcii.md#on-the-gpu)), which decode the sequences together in padded batches. For any
+other method it raises `immunum.Error` (kind `number_many_needs_gpu`) before numbering anything: use `number` for one
+sequence, and for many sequences on the CPU the [Polars expression](polars.md) (`immunum.polars.number`), which runs
+the rows in parallel on every core.
 
 ## Segmentation
 

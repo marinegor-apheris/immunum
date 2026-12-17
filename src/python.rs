@@ -150,8 +150,8 @@ impl Annotator {
     }
 
     /// One `number` result per sequence, in order: what `number` returns for each, an error
-    /// result for a sequence that can't be numbered. The ANARCII models decode the sequences
-    /// together, which is what the `:gpu` methods are for.
+    /// result for a sequence that can't be numbered. Only the `:gpu` methods have it; any other
+    /// method raises `Error` (kind `number_many_needs_gpu`) before numbering anything.
     #[pyo3(signature = (sequences), name = "number_many")]
     pub fn _number_many<'py>(
         &self,
@@ -160,7 +160,9 @@ impl Annotator {
     ) -> PyResult<Bound<'py, PyList>> {
         let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
         // The models run for a while without touching Python
-        let results = py.allow_threads(|| self.number_many(&refs));
+        let results = py
+            .allow_threads(|| self.number_many(&refs))
+            .map_err(raise)?;
         let dicts = sequences
             .iter()
             .zip(results)

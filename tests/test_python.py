@@ -815,17 +815,33 @@ class TestNatDevice:
         assert a.numbering == b.numbering
         assert abs(a.confidence - b.confidence) < 1e-3
 
-    def test_number_many_equals_number(self):
-        try:
-            annotator = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method="nat")
-        except immunum.Error:
-            pytest.skip("this build has no model methods")
+    def test_number_many_equals_number_on_the_gpu(self):
+        annotator = self._gpu_annotator()
+        if annotator is None:
+            pytest.skip("no usable GPU here")
         sequences = [NAT_HEAVY, NAT_HEAVY[:100], "not a sequence", NAT_HEAVY[5:]]
         many = annotator.number_many(sequences)
         for sequence, got in zip(sequences, many):
             want = annotator.number(sequence)
             assert got.numbering == want.numbering
             assert got.error_kind == want.error_kind
+
+    @pytest.mark.parametrize(
+        "method",
+        ["alignment", "nat", "nat:cpu", "anarcii_antibody", "anarcii_antibody_speed", "burn_antibody"],
+    )
+    def test_number_many_refuses_every_cpu_method(self, method):
+        try:
+            annotator = immunum.Annotator(["ig"], "imgt", min_confidence=0.0, method=method)
+        except immunum.Error:
+            pytest.skip("this build has no model methods")
+        with pytest.raises(immunum.Error, match="number_many` is for the GPU methods") as info:
+            annotator.number_many([NAT_HEAVY])
+        assert info.value.kind == "number_many_needs_gpu"
+        assert "number()" in str(info.value)
+        assert "immunum.polars.number" in str(info.value)
+        # number() is unchanged
+        assert annotator.number(NAT_HEAVY).chain == "H"
 
     def test_polars_refuses_an_explicit_gpu(self):
         pl = pytest.importorskip("polars")

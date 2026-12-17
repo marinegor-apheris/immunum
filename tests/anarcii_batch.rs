@@ -1,6 +1,7 @@
 //! Batched numbering against numbering one sequence at a time, and the GPU against the CPU.
 //!
-//! `Annotator::number_many` decodes sequences together as padded batches. Every row must come out
+//! `Annotator::number_batch` (the batched decode behind the GPU-only `number_many`, run here on the
+//! CPU) decodes sequences together as padded batches. Every row must come out
 //! as the sequence alone does: the same chain, the same numbered residues, the same error. The
 //! confidences may differ in the last float digits (a padded matrix product adds in another
 //! order), so they are compared with a tolerance.
@@ -122,7 +123,7 @@ fn mixed_batch(golden: &str) -> Vec<String> {
 
 fn check_batch(annotator: &Annotator, label: &str, sequences: &[String]) {
     let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
-    let batched = annotator.number_many(&refs);
+    let batched = annotator.number_batch(&refs);
     assert_eq!(batched.len(), sequences.len(), "{label}");
     for (sequence, batched) in sequences.iter().zip(&batched) {
         assert_same(label, sequence, &annotator.number(sequence), batched);
@@ -148,8 +149,8 @@ fn a_batch_keeps_the_order_whatever_the_lengths() {
     let forward: Vec<&str> = sequences.iter().map(String::as_str).collect();
     let backward: Vec<&str> = reversed.iter().map(String::as_str).collect();
     let (a, b) = (
-        annotator.number_many(&forward),
-        annotator.number_many(&backward),
+        annotator.number_batch(&forward),
+        annotator.number_batch(&backward),
     );
     for (index, sequence) in sequences.iter().enumerate() {
         assert_same(
@@ -164,14 +165,14 @@ fn a_batch_keeps_the_order_whatever_the_lengths() {
 #[test]
 fn an_empty_batch_and_a_batch_of_one() {
     let annotator = annotator(Method::AnarciiAntibody, &IG);
-    assert!(annotator.number_many(&[]).is_empty());
+    assert!(annotator.number_batch(&[]).is_empty());
     let sequence = golden_sequences("anarcii_golden.jsonl").remove(0);
     check_batch(&annotator, "one", &[sequence]);
 }
 
 #[test]
 fn the_validation_sets_number_alike_in_batches() {
-    // Batches past the CPU batch size, so several chunks run
+    // Many sequences in one batch
     for (file, method, chains) in [
         ("ab_H_imgt.csv", Method::AnarciiAntibody, &IG[..]),
         ("ab_K_imgt.csv", Method::BurnAntibodySpeed, &IG[..]),
@@ -185,11 +186,44 @@ fn the_validation_sets_number_alike_in_batches() {
     }
 }
 
+/// `number_many` is for the GPU methods: every other method refuses it up front, with the way to
+/// number one sequence and many on the CPU.
 #[test]
-fn the_other_methods_loop_over_the_single_path() {
-    let sequences = mixed_batch("anarcii_golden.jsonl");
-    check_batch(&annotator(Method::Alignment, &IG), "alignment", &sequences);
-    check_batch(&annotator(Method::NatCpu, &IG), "nat:cpu", &sequences[..4]);
+fn number_many_refuses_every_cpu_method_up_front() {
+    let sequences = golden_sequences("anarcii_golden.jsonl");
+    let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
+    let mut methods: Vec<(Method, &[Chain])> = vec![
+        (Method::Alignment, &IG[..]),
+        (Method::Nat, &IG[..]),
+        (Method::NatCpu, &IG[..]),
+        (Method::BurnTcrSpeed, &TCR[..]),
+    ];
+    methods.extend(
+        families()
+            .into_iter()
+            .map(|(method, chains, _)| (method, chains)),
+    );
+    for (method, chains) in methods {
+        let error = annotator(method, chains)
+            .number_many(&refs)
+            .expect_err(method.name());
+        assert_eq!(error.kind(), "number_many_needs_gpu", "{method:?}");
+        let text = error.to_string();
+        assert!(
+            text.contains("`number_many` is for the GPU methods"),
+            "{text}"
+        );
+        assert!(text.contains("number()"), "{text}");
+        assert!(text.contains("immunum.polars.number"), "{text}");
+        if method != Method::Alignment {
+            let gpu = format!("`{}:gpu`", method.name().trim_end_matches(":cpu"));
+            assert!(text.contains(&gpu), "{text}");
+        }
+    }
+    // Even an empty list is refused
+    assert!(annotator(Method::Alignment, &IG[..])
+        .number_many(&[])
+        .is_err());
 }
 
 /// The GPU methods, when this build and machine have a GPU: the same numbering as the CPU.
@@ -209,10 +243,14 @@ fn the_gpu_numbers_like_the_cpu_or_refuses_up_front() {
                 let mut sequences = mixed_batch(golden);
                 sequences.extend(validation_sequences("ab_H_imgt.csv", 40));
                 let refs: Vec<&str> = sequences.iter().map(String::as_str).collect();
-                let on_cpu = cpu.number_many(&refs);
-                let on_gpu = gpu.number_many(&refs);
+                let on_cpu = cpu.number_batch(&refs);
+                let on_gpu = gpu.number_many(&refs).unwrap();
                 for ((sequence, a), b) in sequences.iter().zip(&on_cpu).zip(&on_gpu) {
                     assert_same(gpu_method.name(), sequence, a, b);
+                }
+                // and what each sequence gets alone
+                for (sequence, b) in sequences.iter().zip(&on_gpu).take(8) {
+                    assert_same(gpu_method.name(), sequence, &cpu.number(sequence), b);
                 }
                 // One call is a batch of one
                 for sequence in sequences.iter().take(4) {

@@ -416,6 +416,23 @@ impl Method {
         }
     }
 
+    /// What to name as the GPU method of this one in an error: `<method>:gpu`, or the list of
+    /// GPU methods for one that has none (alignment).
+    pub(crate) fn gpu_hint(self) -> String {
+        match self {
+            Method::Alignment => {
+                "`nat:gpu`, `anarcii_*:gpu` and `burn_*:gpu`; alignment has none".into()
+            }
+            other => format!(
+                "`{}:gpu`",
+                other
+                    .name()
+                    .trim_end_matches(":cpu")
+                    .trim_end_matches(":gpu")
+            ),
+        }
+    }
+
     /// Whether this method numbers with an ANARCII model, which needs the `anarcii` feature.
     pub fn uses_model(self) -> bool {
         !matches!(self, Method::Alignment)

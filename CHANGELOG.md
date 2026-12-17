@@ -8,11 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- The ANARCII and `burn_*` models decode sequences in padded batches, and the Python `Annotator` has a batch call,
-  `number_many(sequences)`: one result per sequence, in order, an error result (not an exception) for a sequence that
-  can't be numbered. Each row's numbering equals the one-sequence numbering (padding is masked in the encoder's
-  self-attention and the decoder's cross-attention). On the CPU a batch is at most 16 sequences sorted by length; the
-  decoder keeps its tokens on the device and reads them back once.
+- The ANARCII and `burn_*` models decode sequences in padded batches on the GPU, and the `Annotator` has a batch call,
+  `number_many(sequences)`, for the explicit GPU methods only (`nat:gpu`, `anarcii_*:gpu`, `burn_*:gpu`): one result
+  per sequence, in order, an error result (not an exception) for a sequence that can't be numbered. Each row's
+  numbering equals the one-sequence numbering (padding is masked in the encoder's self-attention and the decoder's
+  cross-attention). A batch is at most 256 sequences sorted by length; the decoder keeps its tokens on the device and
+  reads them back once. Every other method (alignment, `nat`, `nat:cpu`, the CPU `anarcii_*` and `burn_*`) makes
+  `number_many` fail before any sequence is numbered: in Rust with `Error::NumberManyNeedsGpu`, in Python with
+  `immunum.Error` of kind `number_many_needs_gpu`. For one sequence use `number`; for many sequences on the CPU use the
+  Polars expression (`immunum.polars.number`). In Rust `number_many` returns a `Result` of the per-sequence results.
 - `:gpu` on an ANARCII or `burn_*` method name (`anarcii_antibody:gpu`, `burn_tcr_speed:gpu`, ...) runs its model on the
   GPU (the first backend built: CUDA, Metal, ROCm or Vulkan). It is never chosen automatically, it is an error
   (`device_unavailable`) before any sequence is numbered when there is no GPU, and a Polars expression refuses it
@@ -23,8 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error (`device_unavailable`) before any sequence is numbered when there is no usable GPU, and a Polars expression
   refuses it even when there is one (its rows already run in parallel on the cores, where a GPU does not help). The
   CPU path uses Burn's SIMD kernels.
-- `Annotator.number_many` batches the `nat` models too: the sequences are sorted by length and run in padded batches
-  (at most 16 on the CPU, 256 on the GPU), the padding masked in the encoder's self-attention, each row's chain and
+- `number_many` of `nat:gpu` batches the `nat` model too: the sequences are sorted by length and run in padded batches
+  (at most 256, width rounded to a multiple of 8), the padding masked in the encoder's self-attention, each row's chain and
   species slots right after its own `<EOS>`, one forward pass and one read-back of the logits per batch. Each row's
   numbering equals the one-sequence numbering; a sequence that can't be numbered gets its own error.
 - More numbering methods: ports of ANARCII's models (Oxford Protein Informatics Group), which

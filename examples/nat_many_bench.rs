@@ -1,5 +1,6 @@
 //! Time `nat` numbering of the first N reads of a FASTA file: one `number` call per sequence on
-//! the CPU, `number_many` on the CPU, and `number_many` of `nat:gpu` (built with a GPU feature).
+//! the CPU, and `number_many` of `nat:gpu` (built with a GPU feature). `number_many` exists only
+//! for the GPU methods.
 //!
 //! cargo run --release --features anarcii,metal --example nat_many_bench -- reads.fasta [N] [batch...]
 //!
@@ -47,16 +48,17 @@ fn main() {
     let ok = refs.iter().filter(|s| cpu.number(s).is_ok()).count();
     report("nat number loop (CPU)", start.elapsed().as_secs_f64(), ok);
 
-    let start = Instant::now();
-    let ok = cpu.number_many(refs).iter().filter(|r| r.is_ok()).count();
-    report("nat number_many (CPU)", start.elapsed().as_secs_f64(), ok);
-
     match build(Method::NatGpu) {
         Err(error) => println!("nat:gpu unavailable: {error}"),
         Ok(gpu) => {
-            let _ = gpu.number_many(&refs[..refs.len().min(64)]); // warm up the kernels
+            let _ = gpu.number_many(&refs[..refs.len().min(64)]).unwrap(); // warm up the kernels
             let start = Instant::now();
-            let ok = gpu.number_many(refs).iter().filter(|r| r.is_ok()).count();
+            let ok = gpu
+                .number_many(refs)
+                .unwrap()
+                .iter()
+                .filter(|r| r.is_ok())
+                .count();
             report(
                 "nat:gpu number_many (all)",
                 start.elapsed().as_secs_f64(),
@@ -66,7 +68,13 @@ fn main() {
                 let start = Instant::now();
                 let ok: usize = refs
                     .chunks(size)
-                    .map(|chunk| gpu.number_many(chunk).iter().filter(|r| r.is_ok()).count())
+                    .map(|chunk| {
+                        gpu.number_many(chunk)
+                            .unwrap()
+                            .iter()
+                            .filter(|r| r.is_ok())
+                            .count()
+                    })
                     .sum();
                 report(
                     &format!("nat:gpu calls of {size}"),

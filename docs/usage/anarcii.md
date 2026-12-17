@@ -182,28 +182,32 @@ numbered. A Polars expression raises the same error for a `:gpu` method: its row
 cores, where a GPU does not help.
 
 A GPU is slow for one sequence at a time (every decoding step launches many small kernels) and fast for many together,
-so number a list with `Annotator.number_many`:
+so number a list with `Annotator.number_many`, which exists only for the `:gpu` methods:
 
 ```python
 annotator = Annotator(chains=["ig"], scheme="imgt", method="anarcii_antibody:gpu")
 results = annotator.number_many(sequences)
 ```
 
-`number_many` sorts the sequences by length, pads each batch (up to 256 on the GPU, 16 on the CPU) to its longest
+`number_many` sorts the sequences by length, pads each batch (up to 256) to its longest
 sequence and hides the padding from the attention, so every sequence gets the numbering it gets alone. The confidence
 can differ in the last digits, as the GPU adds floats in another order.
 
 Measured on an Apple GPU (Metal), `anarcii_antibody`, one heavy chain at a time versus a list: 110 ms per sequence
 with `number` on the GPU, 9 ms in a list of 16, 5 ms in 64 and 3.5 ms in 256, against 12 ms per sequence for `number` on
-the CPU and 6 ms with `number_many` on the CPU. Timings on a shared machine are noisy.
+the CPU. Timings on a shared machine are noisy.
+
+There is no `number_many` on the CPU: any other method raises `immunum.Error` (kind `number_many_needs_gpu`) before
+numbering anything. For one sequence use `number`; for many sequences on the CPU use the Polars expression
+(`immunum.polars.number`), which runs the rows in parallel on every core.
 
 ### The `nat` model
 
 Plain `nat` (and its synonym `nat:cpu`) always runs on the CPU, even in a build with a GPU backend. `"nat:gpu"` is the
 explicit GPU method: the same rules apply (an error when there is no GPU, refused by a Polars expression even when
-there is one). `Annotator.number_many` batches the `nat` model on both devices: the sequences are sorted by length and
-padded with `<PAD>` to one width in batches of up to 16 (CPU) or 256 (GPU, with the width rounded up to a multiple of 8
-and the rows to a power of two), the padded keys are masked in the encoder's self-attention, and each row keeps its two
+there is one). `Annotator.number_many` of `nat:gpu` batches the `nat` model: the sequences are sorted by length and
+padded with `<PAD>` to one width in batches of up to 256 (the width rounded up to a multiple of 8 and the rows to a
+power of two), the padded keys are masked in the encoder's self-attention, and each row keeps its two
 slot tokens (chain, species) right after its own `<EOS>`. One forward pass and one read-back of the logits serve a
 whole batch; every row then goes through the same chain and species calls, Viterbi and post-processing it does alone.
 
