@@ -134,7 +134,7 @@ fn number_many(
                 .iter()
                 .map(|&index| tokenizer::encode(sequences[index]))
                 .collect();
-            let predictions = predict_batch(model, &device, &sources, on);
+            let predictions = predict_batch(model, &device, &sources, on, usize::MAX);
             for ((&index, src), (predicted, top_logits)) in
                 chunk.iter().zip(&sources).zip(&predictions)
             {
@@ -178,6 +178,32 @@ fn finish(
         query_end,
         states,
     })
+}
+
+/// The top logit of the first token the model of `kind` writes for each of `sequences`: what the
+/// reference's window model scores a window by (see [`window`](crate::anarcii::window)).
+pub(crate) fn first_step_tops(sequences: &[&str], kind: ModelKind, on: NatDevice) -> Vec<f32> {
+    let mut scores = vec![0.0f32; sequences.len()];
+    if sequences.is_empty() {
+        return scores;
+    }
+    let device = crate::nat::device_of(on);
+    let model = model(kind, on);
+    let mut order: Vec<usize> = (0..sequences.len()).collect();
+    order.sort_by_key(|&index| sequences[index].len());
+    for chunk in order.chunks(MAX_BATCH) {
+        let sources: Vec<Vec<u16>> = chunk
+            .iter()
+            .map(|&index| tokenizer::encode(sequences[index]))
+            .collect();
+        for (&index, (_, tops)) in chunk
+            .iter()
+            .zip(predict_batch(model, &device, &sources, on, 1))
+        {
+            scores[index] = tops[0];
+        }
+    }
+    scores
 }
 
 /// The model of `kind` on `on`, loaded once per process and device and reused for every
@@ -228,12 +254,24 @@ fn predict_batch(
     device: &Device,
     sources: &[Vec<u16>],
     on: NatDevice,
+    max_steps: usize,
 ) -> Vec<(Vec<u16>, Vec<f32>)> {
     let count = sources.len();
-    let lengths: Vec<usize> = sources.iter().map(Vec::len).collect();
+    let lengths: Vec<usize> = sources
+        .iter()
+        .map(|source| source.len().min(max_steps))
+        .collect();
     // The reference decodes one token per input id, so the longest row decides the steps.
     let steps = *lengths.iter().max().expect("a batch is never empty");
-    let width = padded_width(steps, on);
+    let source_lengths: Vec<usize> = sources.iter().map(Vec::len).collect();
+    let width = padded_width(
+        source_lengths
+            .iter()
+            .copied()
+            .max()
+            .expect("a batch is never empty"),
+        on,
+    );
     let rows = padded_rows(count, on);
 
     // Row `i` is `sources[i]` and then `<PAD>`; a spare row repeats row 0.
@@ -248,9 +286,11 @@ fn predict_batch(
 
     // A batch whose rows all fill its width has no padding, and so no mask: that is exactly
     // what one sequence on its own runs.
-    let padded = (0..rows).any(|row| lengths[source_of(row)] < width);
+    let padded = (0..rows).any(|row| source_lengths[source_of(row)] < width);
     let (enc_src, mut state) = if padded {
-        let real: Vec<usize> = (0..rows).map(|row| lengths[source_of(row)]).collect();
+        let real: Vec<usize> = (0..rows)
+            .map(|row| source_lengths[source_of(row)])
+            .collect();
         let mask = key_mask(&real, width, device);
         let enc_src = model.encode_masked(src.clone(), &mask);
         let state = model.decoder_state_masked(&enc_src, mask);
@@ -399,6 +439,7 @@ mod tests {
             &weights::device(),
             &[src.clone()],
             NatDevice::Cpu,
+            usize::MAX,
         )
         .pop()
         .expect("one row");

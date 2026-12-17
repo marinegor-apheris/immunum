@@ -563,8 +563,19 @@ impl Annotator {
     // The window the `nat` model reads `sequence` in, when the sequence is longer than one pass
     #[cfg(feature = "anarcii")]
     fn window_for(&self, sequence: &str) -> Option<usize> {
-        let window = NAT_WINDOWS.iter().copied().max().unwrap_or(0);
-        (self.method.is_nat() && sequence.len() > window).then_some(window)
+        let window = self.windows()?.into_iter().max().unwrap_or(0);
+        (sequence.len() > window).then_some(window)
+    }
+
+    // The window sizes this method's model reads a long sequence in; none for alignment
+    #[cfg(feature = "anarcii")]
+    fn windows(&self) -> Option<[usize; 3]> {
+        match self.method {
+            Method::Alignment => None,
+            method if method.is_nat() => Some(NAT_WINDOWS),
+            // The ANARCII models cut a long sequence to one slice instead (`anarcii::window`)
+            _ => None,
+        }
     }
 
     #[cfg(not(feature = "anarcii"))]
@@ -589,7 +600,7 @@ impl Annotator {
         // the end of the sequence: a domain up to a window less a stride is whole in some window, and
         // the best-supported reading across the windows wins below.
         let mut parts: Vec<Range<usize>> = Vec::new();
-        for size in NAT_WINDOWS {
+        for size in self.windows().unwrap_or(NAT_WINDOWS) {
             let size = size.min(sequence.len());
             let mut start = 0;
             loop {
@@ -642,7 +653,8 @@ impl Annotator {
         let mut best = vec![0.0f32; candidates.len() + 1];
         let mut before = Vec::with_capacity(candidates.len());
         for (i, domain) in candidates.iter().enumerate() {
-            let count = candidates[..i].partition_point(|other| other.query_end < domain.query_start);
+            let count =
+                candidates[..i].partition_point(|other| other.query_end < domain.query_start);
             before.push(count);
             best[i + 1] = best[i].max(best[count] + support(domain));
         }
@@ -734,6 +746,21 @@ impl Annotator {
         part: Range<usize>,
         method: Method,
     ) -> Result<Domain, SequenceError> {
+        // A sequence longer than the ANARCII models' context is cut to one slice, the way the
+        // package does (see `anarcii::window`), and the slice numbered
+        let part = if !method.is_nat() && part.len() > crate::anarcii::MAX_SEQUENCE_LENGTH {
+            let kind = method
+                .model_kind()
+                .expect("every model method has a checkpoint");
+            let slice = crate::anarcii::window::slice_of(
+                &sequence[part.clone()],
+                kind,
+                method.model_device(),
+            );
+            part.start + slice.start..part.start + slice.end
+        } else {
+            part
+        };
         let residues = &sequence[part.clone()];
         let maximum = if method.is_nat() {
             crate::nat::max_residues()

@@ -15,6 +15,7 @@
 //! backend also produces, so the numbering schemes are applied by the same code for both backends.
 
 mod decode;
+pub(crate) mod window;
 
 // The single-pass backend (`nat`) reuses this module's encoder, its input tokenizer,
 // its post-processing and its weight loading — their formats are the shared ground
@@ -28,8 +29,8 @@ use crate::alignment::AlignedPosition;
 use crate::nat::NatDevice;
 use crate::types::Chain;
 
-/// The most residues a model reads; the reference numbers longer sequences through a window
-/// search that isn't ported.
+/// The most residues a model reads; a longer sequence is cut to one slice first, as the reference does
+/// (see [`window`]).
 pub(crate) const MAX_SEQUENCE_LENGTH: usize = 200;
 
 /// The model's score, divided by this, is a confidence in `0..=1`: the antibody cut-off score of
