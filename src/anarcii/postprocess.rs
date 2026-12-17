@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use crate::anarcii::tokenizer::{self, residue_letter, OutputToken};
 use crate::anarcii::ModelKind;
-use crate::types::Chain;
+use crate::types::{Chain, InsertionCode};
 
 /// The fewest steps that must count towards the score before their mean logit is one: the
 /// chain call and the numbered positions together.
@@ -47,7 +47,7 @@ pub(crate) struct NumberingEntry {
     /// The IMGT position, 1 to 128.
     pub position: u8,
     /// The insertion letter, `None` when the position has no insertion.
-    pub insertion: Option<char>,
+    pub insertion: Option<InsertionCode>,
     /// The residue letter, or `'-'` for a gap the reference filled in.
     pub residue: char,
 }
@@ -192,7 +192,7 @@ fn build(
 
     // ### 5B   Walk the labels and build the numbering.
     let mut residues: Vec<char> = Vec::with_capacity(residues_len);
-    let mut nums: Vec<(u8, Option<char>)> = Vec::with_capacity(residues_len);
+    let mut nums: Vec<(u8, Option<InsertionCode>)> = Vec::with_capacity(residues_len);
     let mut backfill_residues: Vec<char> = Vec::new();
 
     let mut started = false;
@@ -338,7 +338,7 @@ fn build(
             let missing_count = usize::from(fill_to).saturating_sub(usize::from(last_predicted));
             let sequence_left = residues_len + 2 - eos_position;
             let take = missing_count.min(sequence_left);
-            let missing_nums: Vec<(u8, Option<char>)> = (last_predicted + 1..=fill_to)
+            let missing_nums: Vec<(u8, Option<InsertionCode>)> = (last_predicted + 1..=fill_to)
                 .take(sequence_left)
                 .map(|position| (position, None))
                 .collect();
@@ -441,12 +441,10 @@ pub(crate) const CDR_INSERTION_STARTS: [u8; 3] = [32, 60, 111];
 /// positions around the run.
 pub(crate) const CDR_RANGES: [(u8, u8); 3] = [(27, 38), (56, 65), (105, 117)];
 
-/// The letter of an insertion label. The reference's alphabet is `A` to `Z` then `AA` to
-/// `ZZ`, whose first letter is this for every index. A label past `Z` needs an insertion
-/// run longer than any real CDR and cannot be written with one letter, so it is reported
-/// by its first letter.
-fn insertion_letter(index: usize) -> char {
-    char::from(b'A' + (index % 26) as u8)
+/// The code of an insertion label: the reference's alphabet is `A` to `Z`, then `AA` to `ZZ`,
+/// and a run longer than 52 starts it again.
+fn insertion_letter(index: usize) -> InsertionCode {
+    InsertionCode::from_index(index)
 }
 
 /// The labels for a run of `length` insertion tokens between the positions `start_num` and
@@ -457,7 +455,7 @@ fn build_inward_list(
     length: usize,
     start_num: u8,
     end_num: u8,
-) -> Result<Vec<(u8, Option<char>)>, &'static str> {
+) -> Result<Vec<(u8, Option<InsertionCode>)>, &'static str> {
     if CDR_INSERTION_STARTS.contains(&start_num) {
         // Inside a CDR the letters run inward: the first half of the run carries
         // `start_num` and the second half `end_num`, mirrored so the letters rise towards
@@ -497,7 +495,7 @@ mod tests {
     use crate::anarcii::tokenizer::{encode, ChainLetter};
 
     /// A one-entry numbering for assertions.
-    fn entry(position: u8, insertion: Option<char>, residue: char) -> NumberingEntry {
+    fn entry(position: u8, insertion: Option<InsertionCode>, residue: char) -> NumberingEntry {
         NumberingEntry {
             position,
             insertion,
@@ -618,11 +616,26 @@ mod tests {
             number(&src, &predicted, &logits(src.len(), 20.0)).expect("an insertion run in CDR3");
 
         assert_eq!(numbering.numbering[110], entry(111, None, 'A'));
-        assert_eq!(numbering.numbering[111], entry(111, Some('A'), 'A'));
-        assert_eq!(numbering.numbering[112], entry(111, Some('B'), 'A'));
-        assert_eq!(numbering.numbering[113], entry(112, Some('C'), 'A'));
-        assert_eq!(numbering.numbering[114], entry(112, Some('B'), 'A'));
-        assert_eq!(numbering.numbering[115], entry(112, Some('A'), 'A'));
+        assert_eq!(
+            numbering.numbering[111],
+            entry(111, Some(InsertionCode::One('A')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[112],
+            entry(111, Some(InsertionCode::One('B')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[113],
+            entry(112, Some(InsertionCode::One('C')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[114],
+            entry(112, Some(InsertionCode::One('B')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[115],
+            entry(112, Some(InsertionCode::One('A')), 'A')
+        );
         assert_eq!(numbering.numbering[116], entry(112, None, 'A'));
         assert_eq!(numbering.numbering[120], entry(116, None, 'A'));
         assert_eq!(numbering.numbering[121], entry(117, None, '-'));
@@ -644,10 +657,22 @@ mod tests {
         let numbering =
             number(&src, &predicted, &logits(src.len(), 20.0)).expect("an insertion run in CDR3");
 
-        assert_eq!(numbering.numbering[111], entry(111, Some('A'), 'A'));
-        assert_eq!(numbering.numbering[112], entry(111, Some('B'), 'A'));
-        assert_eq!(numbering.numbering[113], entry(112, Some('B'), 'A'));
-        assert_eq!(numbering.numbering[114], entry(112, Some('A'), 'A'));
+        assert_eq!(
+            numbering.numbering[111],
+            entry(111, Some(InsertionCode::One('A')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[112],
+            entry(111, Some(InsertionCode::One('B')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[113],
+            entry(112, Some(InsertionCode::One('B')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[114],
+            entry(112, Some(InsertionCode::One('A')), 'A')
+        );
         assert_eq!(numbering.numbering[115], entry(112, None, 'A'));
         assert_eq!(numbering.numbering.len(), 132);
     }
@@ -664,7 +689,10 @@ mod tests {
         let numbering =
             number(&src, &predicted, &logits(src.len(), 20.0)).expect("a single insertion in CDR3");
 
-        assert_eq!(numbering.numbering[111], entry(112, Some('A'), 'A'));
+        assert_eq!(
+            numbering.numbering[111],
+            entry(112, Some(InsertionCode::One('A')), 'A')
+        );
         assert_eq!(numbering.numbering[112], entry(112, None, 'A'));
     }
 
@@ -682,8 +710,14 @@ mod tests {
             .expect("an insertion run outside a CDR");
 
         assert_eq!(numbering.numbering[42], entry(43, None, 'A'));
-        assert_eq!(numbering.numbering[43], entry(43, Some('A'), 'A'));
-        assert_eq!(numbering.numbering[44], entry(43, Some('B'), 'A'));
+        assert_eq!(
+            numbering.numbering[43],
+            entry(43, Some(InsertionCode::One('A')), 'A')
+        );
+        assert_eq!(
+            numbering.numbering[44],
+            entry(43, Some(InsertionCode::One('B')), 'A')
+        );
         assert_eq!(numbering.numbering[45], entry(44, None, '-'));
         assert_eq!(numbering.numbering[46], entry(45, None, 'A'));
         // The gap shifts every later position one slot over.
@@ -1132,11 +1166,11 @@ mod tests {
         assert_eq!(
             labels,
             vec![
-                (111, Some('A')),
-                (111, Some('B')),
-                (112, Some('C')),
-                (112, Some('B')),
-                (112, Some('A')),
+                (111, Some(InsertionCode::One('A'))),
+                (111, Some(InsertionCode::One('B'))),
+                (112, Some(InsertionCode::One('C'))),
+                (112, Some(InsertionCode::One('B'))),
+                (112, Some(InsertionCode::One('A'))),
             ]
         );
 
@@ -1144,16 +1178,16 @@ mod tests {
         assert_eq!(
             labels,
             vec![
-                (111, Some('A')),
-                (111, Some('B')),
-                (112, Some('B')),
-                (112, Some('A')),
+                (111, Some(InsertionCode::One('A'))),
+                (111, Some(InsertionCode::One('B'))),
+                (112, Some(InsertionCode::One('B'))),
+                (112, Some(InsertionCode::One('A'))),
             ]
         );
 
         // A single insertion carries the letter of the end number.
         let labels = build_inward_list(1, 111, 112).expect("a run at a CDR insertion start");
-        assert_eq!(labels, vec![(112, Some('A'))]);
+        assert_eq!(labels, vec![(112, Some(InsertionCode::One('A')))]);
     }
 
     #[test]
@@ -1161,7 +1195,11 @@ mod tests {
         let labels = build_inward_list(3, 44, 45).expect("a run outside a CDR");
         assert_eq!(
             labels,
-            vec![(44, Some('A')), (44, Some('B')), (44, Some('C'))]
+            vec![
+                (44, Some(InsertionCode::One('A'))),
+                (44, Some(InsertionCode::One('B'))),
+                (44, Some(InsertionCode::One('C')))
+            ]
         );
     }
 

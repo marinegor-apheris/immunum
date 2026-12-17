@@ -573,15 +573,100 @@ pub fn scheme_supports_chain(scheme: &str, chain: &str) -> Result<bool> {
     Ok(scheme.parse::<Scheme>()?.supports(chain.parse()?))
 }
 
+/// An insertion code: one letter (`A`), or the same letter twice (`AA`) for a run of more than 26
+/// insertions, as the ANARCII package writes them: `A` to `Z`, then `AA` to `ZZ`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InsertionCode {
+    /// One letter: `A`
+    One(char),
+    /// The letter twice: `AA`
+    Two(char),
+}
+
+impl InsertionCode {
+    /// The code of the `index`-th insertion of a run (0 is `A`, 25 is `Z`, 26 is `AA`, 51 is `ZZ`).
+    /// A run of more than 52 insertions starts the alphabet again, as the ANARCII package does.
+    pub fn from_index(index: usize) -> Self {
+        let index = index % 52;
+        let letter = char::from(b'A' + (index % 26) as u8);
+        if index < 26 {
+            Self::One(letter)
+        } else {
+            Self::Two(letter)
+        }
+    }
+
+    /// The letter, once or twice
+    pub fn letter(self) -> char {
+        match self {
+            Self::One(letter) | Self::Two(letter) => letter,
+        }
+    }
+}
+
+impl fmt::Display for InsertionCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::One(letter) => write!(f, "{letter}"),
+            Self::Two(letter) => write!(f, "{letter}{letter}"),
+        }
+    }
+}
+
+impl FromStr for InsertionCode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let mut letters = s.chars();
+        match (letters.next(), letters.next(), letters.next()) {
+            (Some(a), None, _) if a.is_alphabetic() => Ok(Self::One(a)),
+            (Some(a), Some(b), None) if a.is_alphabetic() && a == b => Ok(Self::Two(a)),
+            _ => Err(Error::InvalidPosition(format!(
+                "invalid insertion part: {s}"
+            ))),
+        }
+    }
+}
+
+impl Serialize for InsertionCode {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for InsertionCode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+// Python sees an insertion code as the string it is written as: `"A"`, `"AA"`
+#[cfg(feature = "python")]
+impl<'py> IntoPyObject<'py> for InsertionCode {
+    type Target = pyo3::types::PyString;
+    type Output = Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> std::result::Result<Self::Output, Self::Error> {
+        Ok(pyo3::types::PyString::new(py, &self.to_string()))
+    }
+}
+
 /// Position in a numbered sequence
-/// Can be a simple number or a number with an insertion letter (e.g., "111A")
+/// Can be a simple number or a number with an insertion code (e.g., "111A", "111AA")
 #[cfg_attr(feature = "python", pyclass(get_all))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Position {
     /// The numeric part of the position (max 128 for IMGT)
     pub number: u8,
-    /// Optional insertion letter (for IMGT: A, B, C, etc.)
-    pub insertion: Option<char>,
+    /// Optional insertion code (for IMGT: A, B, C, ... Z, then AA, BB, ... ZZ)
+    pub insertion: Option<InsertionCode>,
 }
 
 impl Position {
@@ -595,6 +680,14 @@ impl Position {
 
     /// Create a new position with a number and insertion letter
     pub fn with_insertion(number: u8, insertion: char) -> Self {
+        Self {
+            number,
+            insertion: Some(InsertionCode::One(insertion)),
+        }
+    }
+
+    /// Create a new position with a number and an insertion code
+    pub fn with_insertion_code(number: u8, insertion: InsertionCode) -> Self {
         Self {
             number,
             insertion: Some(insertion),
@@ -635,18 +728,10 @@ impl FromStr for Position {
             .parse()
             .map_err(|_| Error::InvalidPosition(format!("invalid number: {}", s)))?;
 
-        // Parse insertion letter if present
+        // Parse the insertion code if present
         let insertion = match &s[digit_end..] {
             "" => None,
-            rest if rest.len() == 1 && rest.chars().next().unwrap().is_alphabetic() => {
-                Some(rest.chars().next().unwrap())
-            }
-            _ => {
-                return Err(Error::InvalidPosition(format!(
-                    "invalid insertion part: {}",
-                    s
-                )));
-            }
+            rest => Some(rest.parse::<InsertionCode>()?),
         };
 
         Ok(Self { number, insertion })
@@ -834,6 +919,21 @@ mod tests {
     }
 
     #[test]
+    fn insertion_codes_run_a_to_z_then_aa_to_zz() {
+        assert_eq!(InsertionCode::from_index(0).to_string(), "A");
+        assert_eq!(InsertionCode::from_index(25).to_string(), "Z");
+        assert_eq!(InsertionCode::from_index(26).to_string(), "AA");
+        assert_eq!(InsertionCode::from_index(51).to_string(), "ZZ");
+        // the ANARCII alphabet starts again after 52
+        assert_eq!(InsertionCode::from_index(52).to_string(), "A");
+        assert!("AB".parse::<InsertionCode>().is_err());
+        assert_eq!(
+            "ZZ".parse::<InsertionCode>().unwrap(),
+            InsertionCode::Two('Z')
+        );
+    }
+
+    #[test]
     fn test_position_parsing() {
         let pos = "111".parse::<Position>().unwrap();
         assert_eq!(pos.number, 111);
@@ -841,7 +941,11 @@ mod tests {
 
         let pos = "111A".parse::<Position>().unwrap();
         assert_eq!(pos.number, 111);
-        assert_eq!(pos.insertion, Some('A'));
+        assert_eq!(pos.insertion, Some(InsertionCode::One('A')));
+
+        let pos = "111AA".parse::<Position>().unwrap();
+        assert_eq!(pos.insertion, Some(InsertionCode::Two('A')));
+        assert_eq!(pos.to_string(), "111AA");
 
         assert!("".parse::<Position>().is_err());
         assert!("A".parse::<Position>().is_err());

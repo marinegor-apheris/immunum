@@ -407,8 +407,8 @@ mod tests {
     }
 
     /// The insertion letter of a label such as `111A`.
-    fn insertion(label: &str) -> Option<char> {
-        label.chars().find(|character| character.is_alphabetic())
+    fn insertion(label: &str) -> Option<crate::types::InsertionCode> {
+        label.trim_start_matches(char::is_numeric).parse().ok()
     }
 
     /// Numbers `golden`'s sequence through the whole chain, and checks it against the
