@@ -626,16 +626,16 @@ class TestAnarciiMethod:
         assert "".join(segments.as_dict().values()) == numbered["sequence"]
         assert segments.cdr3
 
-    def test_a_long_sequence_is_reported_as_too_long(self, anarcii):
+    def test_a_long_sequence_is_cut_to_a_slice_and_numbered(self, anarcii):
         numbered = next(case for case in ANARCII_GOLDEN if case["error"] is None)
-        sequence = numbered["sequence"] + "G" * (201 - len(numbered["sequence"]))
+        sequence = numbered["sequence"] + "G" * (261 - len(numbered["sequence"]))
 
         result = anarcii.number(sequence)
 
-        assert result.error_kind == "sequence_too_long"
-        assert result.numbering is None
-        [domain] = anarcii.number_domains(sequence)
-        assert domain.error_kind == "sequence_too_long"
+        # The package numbers one slice of at most 200 residues of a longer sequence, and so does the port
+        assert result.error_kind is None
+        assert result.query_start == 0
+        assert result.query_end < len(sequence) - 1
 
     def test_a_chain_that_was_not_asked_for_is_reported(self):
         kappa = next(case for case in ANARCII_GOLDEN if case["chain"] == "K")
