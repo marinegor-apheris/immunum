@@ -906,10 +906,15 @@ class TeacherCorpus:
     def __init__(self, path: Path):
         self.path = path
         self.file = pq.ParquetFile(path)
-        groups, indices = [], []
+        groups, indices, clean = [], [], []
         offset = 0
         for group in range(self.file.num_row_groups):
             frame = pl.from_arrow(self.file.read_row_group(group, columns=TEACHER_ROW_GROUP_COLUMNS))
+            # A row that holds anything but the 20 amino acids and X (B, Z, U, ...) is never trained on or
+            # validated on; it still takes its place in the split, so that the held-out rows of an earlier run stay held out
+            valid = frame.select(
+                (~pl.col("sequence").str.to_uppercase().str.contains("[^ACDEFGHIKLMNPQRSTVWYX]")).fill_null(False)
+            ).to_series().to_numpy()
             keep = frame.select(
                 (
                     pl.col("ok")
@@ -919,11 +924,14 @@ class TeacherCorpus:
             ).to_series().to_numpy()
             names = (frame["chain"] + "|" + frame["species"]).to_numpy()
             groups.append(names[keep])
+            clean.append(valid[keep])
             indices.append(np.flatnonzero(keep) + offset)
             offset += frame.height
         self.rows = offset
         names = np.concatenate(groups)
         self.indices = np.concatenate(indices)
+        self.clean = np.concatenate(clean)
+        print(f"teacher corpus: {int((~self.clean).sum())} eligible rows hold a letter other than the 20 amino acids and X; they are left out")
         self.group_names, self.group_of = np.unique(names, return_inverse=True)
         print(f"teacher corpus: {len(self.indices)} of {self.rows} rows eligible, {len(self.group_names)} chain|species groups")
 
@@ -933,9 +941,11 @@ class TeacherCorpus:
         training, validation = {}, {}
         for group in range(len(self.group_names)):
             members = self.indices[self.group_of == group]
-            members = members[rng.permutation(len(members))]
+            usable = self.clean[self.group_of == group]
+            order = rng.permutation(len(members))
+            members, usable = members[order], usable[order]
             held = min(validation_cap, len(members) // 20)
-            validation[group], training[group] = members[:held], members[held:]
+            validation[group], training[group] = members[:held][usable[:held]], members[held:][usable[held:]]
         return training, validation
 
     def read(self, wanted: np.ndarray) -> tuple[list[Row], list[int]]:
@@ -2351,6 +2361,58 @@ def evaluate(
     return metrics
 
 
+def evaluate_groups(
+    model: NativeModel, rows: list[Row], batch_size: int, lattice: "Lattice | None" = None
+) -> dict[str, dict[str, float]]:
+    """The held-out rows per chain|species group, read off as the binary does (the lattice's Viterbi when there is
+    one): `rows` is the share of rows whose every label is the teacher's, `span_end` the share whose last numbered
+    residue is the teacher's, `residues` the share of residues with the teacher's label, and `chain` / `species` the
+    share of rows whose slot calls are right. A small group (VNAR, TCR gamma and delta) is where a global average
+    hides a loss, so the epoch's log carries this table."""
+    model.eval()
+    device = next(model.parameters()).device
+    data = prepare_epoch(rows, None, False)
+    tally: dict[str, list[float]] = {}
+    with torch.inference_mode():
+        for start in range(0, len(rows), batch_size):
+            indices = np.arange(start, min(start + batch_size, len(rows)))
+            ids, targets, _, residue_mask, chain_index, _, _ = make_batch(data, indices, device)
+            logits = model(ids, pad_mask=ids == PAD)
+            argmax = logits.argmax(dim=-1)
+            lengths = residue_mask.sum(dim=1)
+            width = int(lengths.max())
+            emissions = F.log_softmax(logits[:, 1 : width + 1], dim=-1)
+            decoded = lattice.viterbi(emissions, lengths, chain_index.to(device)) if lattice is not None else emissions.argmax(dim=-1)
+            gold = targets[:, 1 : width + 1]
+            valid = residue_mask[:, 1 : width + 1]
+            wrong = (decoded != gold) & valid
+            is_position = lambda labels: (labels >= POSITION_MIN) & (labels <= POSITION_MAX) & valid
+            index = torch.arange(width, device=device)[None, :] + 1
+            last_gold = torch.where(is_position(gold), index, torch.zeros_like(index)).max(dim=1).values
+            last_got = torch.where(is_position(decoded), index, torch.zeros_like(index)).max(dim=1).values
+            for row, source in enumerate(indices):
+                length = int(lengths[row])
+                key = f"{rows[source].chain}|{rows[source].species}"
+                entry = tally.setdefault(key, [0, 0, 0, 0, 0, 0, 0])
+                entry[0] += 1
+                entry[1] += int(not wrong[row].any())
+                entry[2] += int(last_gold[row] == last_got[row])
+                entry[3] += length - int(wrong[row].sum())
+                entry[4] += length
+                entry[5] += int(argmax[row, length + 2] == targets[row, length + 2])
+                entry[6] += int(argmax[row, length + 3] == targets[row, length + 3])
+    return {
+        key: {"n": int(e[0]), "rows": e[1] / e[0], "span_end": e[2] / e[0], "residues": e[3] / e[4], "chain": e[5] / e[0], "species": e[6] / e[0]}
+        for key, e in sorted(tally.items())
+    }
+
+
+def print_groups(groups: dict[str, dict[str, float]], label: str) -> None:
+    print(f"{label} per group (held-out rows; Viterbi): group, n, rows exact, span end, residues, chain, species")
+    for key, g in groups.items():
+        print(f"{label}   {key:12s} {g['n']:5d}  {g['rows']:.3f}  {g['span_end']:.3f}  {g['residues']:.4f}  {g['chain']:.3f}  {g['species']:.3f}")
+
+
 def evaluate_segments(
     model: NativeModel, rows: list[Row], batch_size: int, lattice: "Lattice | None" = None
 ) -> dict[str, float]:
@@ -2558,6 +2620,11 @@ def train_model(
                 f"early start {metrics['segment_early_start_rate']:.4f}"
             )
         final = metrics
+        groups = evaluate_groups(model, validation, args.batch_size, lattice)
+        print_groups(groups, f"epoch {epoch}")
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        with (args.out_dir / "group_metrics.jsonl").open("a") as handle:
+            handle.write(json.dumps({"epoch": epoch + args.epoch_offset, "groups": groups}) + "\n")
         print(
             f"epoch {epoch}  {metrics['position_accuracy']:.4f}    "
             f"{metrics['chain_accuracy']:.3f}  {metrics['species_accuracy']:.3f}   "
@@ -2904,6 +2971,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segment-share", type=float, default=0.5,
                         help="share of an epoch's --epoch-rows drawn from --segment-parquet (default 0.5: half "
                         "numbered, half segment-only)")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="load --init, print the per chain|species validation table and exit (no training)")
     parser.add_argument("--segment-loss", choices=["path", "residue"], default="path",
                         help="how a segment-only row is scored: over whole lattice paths (default: -log of the probability "
                         "of the paths whose every residue has a label of its segment) or per residue (a set-valued "
@@ -3041,7 +3110,7 @@ def main() -> None:
             return balanced_rows(corpus, training_pools, args.epoch_rows, args.min_per_group,
                                  np.random.default_rng([args.seed, 2, epoch + args.epoch_offset]), f"epoch {epoch}", boost)
 
-        training = resample(1)
+        training = resample(1) if not args.eval_only else []
         rows = validation  # all the metadata the manifest needs; the epoch's rows stay with train_model
     else:
         self_check_teachers()
@@ -3068,6 +3137,9 @@ def main() -> None:
                 None if args.no_augment else (args.max_flank, args.truncation_3p_rate, args.extra_flank_rate),
             )
         lattice = Lattice(table, args.learn_transitions).to(DEVICE)
+    if args.eval_only:
+        print_groups(evaluate_groups(model, validation, args.batch_size, lattice), "eval")
+        return
     train_count = len(training)
     holder = [training]
     del training  # train_model owns the rows now, so it can free them between epochs
