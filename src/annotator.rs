@@ -1,5 +1,12 @@
 //! High-level API for sequence annotation and chain detection
 use std::cell::RefCell;
+
+/// The sizes of the windows `nat` numbers a long sequence in
+#[cfg(feature = "anarcii")]
+const NAT_WINDOWS: [usize; 3] = [160, 200, 256];
+/// How far apart the windows of each size start
+#[cfg(feature = "anarcii")]
+const NAT_STRIDE: usize = 32;
 use std::ops::Range;
 
 use crate::alignment::{align, AlignBuffer, AlignedPosition, Alignment};
@@ -550,7 +557,7 @@ impl Annotator {
     // The window the `nat` model reads `sequence` in, when the sequence is longer than one pass
     #[cfg(feature = "anarcii")]
     fn window_for(&self, sequence: &str) -> Option<usize> {
-        let window = crate::nat::max_residues();
+        let window = NAT_WINDOWS.iter().copied().max().unwrap_or(0);
         (self.method.is_nat() && sequence.len() > window).then_some(window)
     }
 
@@ -572,15 +579,24 @@ impl Annotator {
         sequence: &str,
         window: usize,
     ) -> Result<Vec<Domain>, SequenceError> {
-        let stride = window / 2;
-        let mut starts: Vec<usize> = (0..sequence.len().saturating_sub(window))
-            .step_by(stride)
-            .collect();
-        starts.push(sequence.len() - window);
+        // Windows of every size, starting every NAT_STRIDE residues, the last of each size flush with
+        // the end of the sequence: a domain up to a window less a stride is whole in some window, and
+        // the best-supported reading across the windows wins below.
+        let mut parts: Vec<Range<usize>> = Vec::new();
+        for size in NAT_WINDOWS {
+            let size = size.min(sequence.len());
+            let mut start = 0;
+            loop {
+                parts.push(start..start + size);
+                if start + size >= sequence.len() {
+                    break;
+                }
+                start = (start + NAT_STRIDE).min(sequence.len() - size);
+            }
+        }
         let mut candidates = Vec::new();
         let mut first_error = None;
-        for start in starts {
-            let part = start..start + window;
+        for part in parts {
             match self.aligned_domain(sequence, part.clone()) {
                 Ok(best) => {
                     // A window's best reading may be a fragment cut by its edge, below the minimum
